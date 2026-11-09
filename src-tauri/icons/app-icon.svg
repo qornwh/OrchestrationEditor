@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024">
+  <!-- OrchestrationEditor 앱 아이콘 (A2 · 붓): 3박자 지휘 도형. 내려치는 1박은 굵게, 2박은 중간, 돌아오는 3박은 가늘게. 한 가지 색. 배경 없음.
+       그린 영역(28.9~91.4, 0.4~85.0)의 중심 (60.16, 42.68)을 캔버스 가운데로 옮기고 여백을 위해 0.94배로 줄였다. -->
+  <g transform="translate(50 50) scale(0.94) translate(-60.16 -42.68)" fill="none" stroke="#E5533D" stroke-linecap="round">
+    <path d="M 82 66 C 91 73, 93 56, 81 44 C 69 32, 53 20, 40 12" stroke-width="4.5"/>
+    <path d="M 37 76 C 39 87, 51 78, 57 68 C 63 59, 74 59, 82 66" stroke-width="8"/>
+    <path d="M 40 12 C 36 36, 34 58, 37 76" stroke-width="13"/>
+    <path d="M 40 12 L 52 2" stroke-width="3"/>
+  </g>
+</svg>

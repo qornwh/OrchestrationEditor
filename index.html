@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OrchestrationEditor</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <header class="topbar">
+      <div class="brand">OrchestrationEditor</div>
+      <div class="engine">
+        <span id="engine-pill" class="pill pill-unknown">Docker 확인 중</span>
+        <span id="engine-detail" class="muted small"></span>
+        <button id="engine-refresh" type="button">다시 확인</button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar" aria-label="프로젝트">
+        <div class="side-head">
+          <span>프로젝트</span>
+          <button id="project-add" type="button" class="icon-btn" title="프로젝트 폴더 열기" aria-label="프로젝트 폴더 열기">+</button>
+        </div>
+        <div id="project-tabs" class="plist" role="tablist" aria-label="열린 프로젝트" aria-orientation="vertical"></div>
+        <button type="button" class="side-foot" data-nav="app">앱 설정</button>
+      </aside>
+
+      <main class="views">
+        <!-- 선택한 프로젝트 머리말 + 프로젝트별 탭 -->
+        <div id="project-bar" class="project-bar">
+          <div class="pbar-row">
+            <div class="head-title">
+              <h1 id="pbar-name">열린 프로젝트 없음</h1>
+              <div id="project-path" class="muted small mono"></div>
+            </div>
+            <div id="project-actions" class="head-actions" hidden>
+              <span id="project-msg" class="msg" role="status"></span>
+              <button id="project-check" type="button">실행 전 점검</button>
+              <button id="project-save" type="button" class="primary">저장</button>
+            </div>
+          </div>
+          <nav class="ptabs-nav" role="tablist" aria-label="프로젝트 화면">
+            <button type="button" role="tab" data-nav="run">실행</button>
+            <button type="button" role="tab" data-nav="project">프로젝트 설정</button>
+            <button type="button" role="tab" data-nav="knowledge">지식</button>
+            <button type="button" role="tab" data-nav="preflight">실행 전 점검</button>
+            <button type="button" role="tab" data-nav="containers">작업 컨테이너</button>
+          </nav>
+        </div>
+
+        <!-- 실행 -->
+        <section data-view="run" aria-label="실행" hidden>
+          <div class="toolbar">
+            <div class="head-actions">
+              <label class="inline"><span>계획</span><select id="run-plan"></select></label>
+              <button id="run-refresh" type="button">새로고침</button>
+            </div>
+            <span id="run-msg" class="msg" role="status"></span>
+          </div>
+          <div id="run-body"></div>
+          <div id="run-log" class="run-log" aria-live="polite" hidden></div>
+          <div id="run-result" class="panel" hidden></div>
+        </section>
+
+        <!-- 프로젝트 설정 -->
+        <section data-view="project" aria-label="프로젝트 설정">
+
+          <div id="project-empty" class="empty-state">
+            <h2>프로젝트 폴더를 여세요</h2>
+            <p class="muted">폴더를 훑어 빌드·테스트 명령과 실행 환경을 자동으로 채운 초안을 만들어 드립니다. 확인하고 저장하면 <span class="mono">.orchestration/project.toml</span>이 생깁니다.</p>
+            <button id="project-open-empty" type="button" class="primary">폴더 열기</button>
+          </div>
+
+          <div id="project-editor" hidden>
+            <div id="project-draft" class="banner" hidden></div>
+            <div class="tabs" role="tablist">
+              <button type="button" role="tab" data-tab="form" class="active">폼</button>
+              <button type="button" role="tab" data-tab="raw">원문 (TOML)</button>
+            </div>
+            <form id="project-form" class="settings-form" onsubmit="return false"></form>
+            <div id="project-raw-wrap" hidden>
+              <textarea id="project-raw" class="raw" spellcheck="false" aria-label="project.toml 원문"></textarea>
+              <p class="hint">원문에서 저장하면 쓴 그대로(주석 포함) 저장됩니다. 문법이 틀리면 저장하지 않습니다.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 지식 -->
+        <section data-view="knowledge" aria-label="지식" hidden>
+          <div class="toolbar">
+            <span id="kb-summary" class="muted small"></span>
+            <div class="head-actions">
+              <span id="kb-msg" class="msg" role="status"></span>
+              <select id="kb-import-scope" aria-label="가져온 문서를 둘 위치">
+                <option value="team">팀 문서로</option>
+                <option value="personal">개인 문서로</option>
+              </select>
+              <button id="kb-import" type="button">파일 가져오기</button>
+              <button id="kb-new" type="button" class="primary">새 문서</button>
+            </div>
+          </div>
+          <div id="kb-budget" class="budget"></div>
+          <div class="kb">
+            <div id="kb-list" class="kb-list" aria-label="문서 목록"></div>
+            <div id="kb-editor" class="kb-editor"></div>
+          </div>
+          <div id="kb-drop" class="dropzone" hidden>여기에 놓으면 문서로 가져옵니다 (md · txt · pdf · docx)</div>
+        </section>
+
+        <!-- 실행 전 점검 -->
+        <section data-view="preflight" aria-label="실행 전 점검" hidden>
+          <div class="toolbar">
+            <span class="muted small">저장된 설정 기준으로 실행할 수 있는지 확인합니다.</span>
+            <button id="preflight-run" type="button">다시 점검</button>
+          </div>
+          <p id="preflight-summary" class="summary"></p>
+          <p id="preflight-msg" class="msg" role="status"></p>
+          <ul id="preflight-list" class="issues"></ul>
+        </section>
+
+        <!-- 작업 컨테이너 -->
+        <section data-view="containers" aria-label="작업 컨테이너" hidden>
+          <div class="toolbar">
+            <span class="muted small">앱이 만든 작업 컨테이너를 만들고, 명령을 실행하고, 멈춥니다.</span>
+            <button id="tasks-refresh" type="button">목록 새로고침</button>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>실행 환경</h2>
+              <div class="head-actions">
+                <button id="env-import" type="button">스냅샷 불러오기</button>
+                <button id="env-export" type="button">스냅샷 내보내기</button>
+                <button id="env-prepare" type="button" class="primary">환경 준비</button>
+              </div>
+            </div>
+            <p class="hint">프로젝트의 <span class="mono">.orchestration/environment/Dockerfile</span>로 이미지를 만듭니다. 이미지가 없으면 스냅샷에서 불러오고, 스냅샷도 없으면 빌드한 뒤 스냅샷을 저장합니다. 다른 PC로 옮길 때는 스냅샷을 내보내서 그 PC에서 불러오세요.</p>
+            <div id="env-status" class="env-status"></div>
+            <pre id="env-log" class="output env-log" hidden></pre>
+          </div>
+          <div class="panel">
+            <form id="create-form" class="create-form">
+              <label>
+                <span>작업 ID</span>
+                <input id="create-task-id" placeholder="t1-backend" autocomplete="off" required />
+              </label>
+              <label class="grow">
+                <span>이미지 (digest 고정)</span>
+                <input id="create-image" placeholder="node:22@sha256:…" autocomplete="off" required />
+              </label>
+              <button type="submit" class="primary">만들고 시작</button>
+            </form>
+            <p id="create-msg" class="msg" role="status"></p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>작업</th><th>상태</th><th>이미지</th><th>CPU · 메모리</th><th class="actions-col">동작</th></tr>
+                </thead>
+                <tbody id="task-rows">
+                  <tr><td colspan="5" class="empty">Docker에 연결되면 앱이 만든 작업 컨테이너가 여기에 표시됩니다.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>명령 실행</h2>
+              <span id="exec-target" class="muted">작업을 선택하세요</span>
+            </div>
+            <form id="exec-form" class="exec-form">
+              <label class="grow">
+                <span>명령 (sh -c 로 실행, 작업 폴더는 /workspace)</span>
+                <input id="exec-cmd" placeholder="ls -la && node --version" autocomplete="off" required />
+              </label>
+              <label>
+                <span>토큰 주입</span>
+                <select id="exec-inject"><option value="">없음</option><option value="claude">Claude</option></select>
+              </label>
+              <label class="narrow">
+                <span>제한(초)</span>
+                <input id="exec-timeout" type="number" min="1" max="3600" value="60" />
+              </label>
+              <button type="submit" class="primary">실행</button>
+            </form>
+            <div id="exec-meta" class="exec-meta"></div>
+            <pre id="exec-output" class="output" aria-live="polite">실행 결과가 여기에 표시됩니다.</pre>
+          </div>
+        </section>
+
+        <!-- 앱 설정 -->
+        <section data-view="app" aria-labelledby="app-title" hidden>
+          <div class="view-head"><h1 id="app-title">앱 설정</h1></div>
+          <div class="panel">
+            <h2>실행 기본값</h2>
+            <p class="hint">새 실행을 만들 때 미리 채워지는 값입니다. 실행할 때마다 바꿀 수 있습니다.</p>
+            <div class="grid3">
+              <label><span>동시 실행 수</span><input id="app-max_parallel" type="number" min="1" max="16" /></label>
+              <label><span>최대 반복 횟수</span><input id="app-max_rounds" type="number" min="1" max="50" /></label>
+              <label><span>목표당 예산 (분)</span><input id="app-budget_minutes" type="number" min="1" max="1440" /></label>
+            </div>
+            <label class="block">
+              <span>실행할 때마다 확인받을 범위</span>
+              <select id="app-confirm">
+                <option value="plan">목표와 계획만</option>
+                <option value="plan_and_budget">목표·계획에 예산과 결과 반영 방식까지</option>
+              </select>
+            </label>
+            <div class="savebar">
+              <button id="app-save" type="button" class="primary">저장</button>
+              <span id="app-msg" class="msg" role="status"></span>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>공급자 토큰</h2>
+              <span id="cred-dir" class="muted mono small"></span>
+            </div>
+            <p class="hint">토큰은 이 PC의 앱 데이터 폴더에 평문 파일로 저장됩니다. 프로젝트 폴더·컨테이너 볼륨·이미지에는 들어가지 않고, 명령을 실행할 때만 컨테이너에 넣습니다. Claude 토큰은 터미널에서 <span class="mono">claude setup-token</span>을 실행해 받을 수 있습니다.</p>
+            <div id="cred-rows" class="cred-rows"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 첫 실행 마법사 -->
+    <div id="wizard" class="wizard" hidden role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+      <div class="wizard-card">
+        <div class="wiz-top">
+          <h1 id="wiz-title">시작하기</h1>
+          <div class="dots" aria-hidden="true"><span class="dot" data-dot="1"></span><span class="dot" data-dot="2"></span><span class="dot" data-dot="3"></span></div>
+        </div>
+
+        <div data-step="1">
+          <h2>1. Docker 확인</h2>
+          <p class="muted">모든 작업은 Docker 컨테이너 안에서 실행됩니다.</p>
+          <p id="wiz-docker" class="wiz-status"></p>
+          <div class="wiz-actions">
+            <button id="wiz-recheck" type="button">다시 확인</button>
+            <button id="wiz-next-1" type="button" class="primary">다음</button>
+          </div>
+        </div>
+
+        <div data-step="2" hidden>
+          <h2>2. Claude 연결</h2>
+          <p class="muted">터미널에서 <span class="mono">claude setup-token</span>을 실행하고, 브라우저에서 승인한 뒤 나온 토큰을 붙여 넣으세요. 토큰은 이 PC에만 저장됩니다.</p>
+          <label class="block"><span>Claude 토큰</span><input id="wiz-token" type="password" autocomplete="off" placeholder="sk-ant-oat01-…" /></label>
+          <p id="wiz-token-msg" class="msg" role="status"></p>
+          <div class="wiz-actions">
+            <button id="wiz-back-2" type="button">이전</button>
+            <button id="wiz-skip-2" type="button">나중에</button>
+            <button id="wiz-token-save" type="button" class="primary">저장하고 다음</button>
+          </div>
+        </div>
+
+        <div data-step="3" hidden>
+          <h2>3. 프로젝트 열기</h2>
+          <p class="muted">작업할 저장소 폴더를 고르세요. 폴더를 훑어 설정 초안을 만들어 드립니다.</p>
+          <div class="wiz-actions">
+            <button id="wiz-back-3" type="button">이전</button>
+            <button id="wiz-later" type="button">나중에</button>
+            <button id="wiz-open" type="button" class="primary">폴더 열기</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

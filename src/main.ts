@@ -1,0 +1,53 @@
+// 앱 시작점: 화면 전환, 첫 실행 마법사, 최근 프로젝트 열기.
+import { api } from "./api";
+import { initAppSettings, renderAppSettings } from "./appsettings";
+import { initContainers, refreshTasks } from "./containers";
+import { initEnvironment, renderEnvironment } from "./environment";
+import { initKnowledge, renderKnowledge } from "./knowledge";
+import { initRun, renderRun } from "./run";
+import { $ } from "./dom";
+import { refreshEngine } from "./engine";
+import { runPreflight, initPreflight } from "./preflight";
+import { initProject, openProject, renderTabs } from "./project";
+import { onShow, show, state, type ViewName } from "./state";
+import { initWizard, openWizard } from "./wizard";
+
+function initNav() {
+  document.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((b) =>
+    b.addEventListener("click", () => show(b.dataset.nav as ViewName)),
+  );
+  onShow((view) => {
+    if (view === "preflight") void runPreflight();
+    if (view === "knowledge") void renderKnowledge();
+    if (view === "run") void renderRun();
+    if (view === "app") void renderAppSettings();
+    if (view === "containers") {
+      void refreshTasks();
+      void renderEnvironment();
+    }
+  });
+  $("engine-refresh").addEventListener("click", () => void refreshEngine());
+}
+
+window.addEventListener("DOMContentLoaded", async () => {
+  initNav();
+  initPreflight();
+  initContainers();
+  initEnvironment();
+  initKnowledge();
+  initRun();
+  initAppSettings();
+  initWizard();
+  show("project");
+  void refreshEngine();
+
+  state.app = await api.appSettingsGet();
+  await initProject();
+  renderTabs();
+  const last = state.app.last_project ?? state.app.recent_projects[state.app.recent_projects.length - 1];
+  if (!state.app.setup_done) {
+    openWizard();
+  } else if (last) {
+    await openProject(last);
+  }
+});

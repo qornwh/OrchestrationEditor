@@ -7,6 +7,8 @@ pub mod run;
 mod run_commands;
 mod knowledge_commands;
 pub mod settings;
+pub mod team;
+mod team_commands;
 mod settings_commands;
 
 use tauri::Manager;
@@ -29,6 +31,8 @@ pub fn run() {
                 image_policy: ImagePolicy::default(),
                 settings_path: settings::app::app_settings_path(&data_dir),
                 data_dir,
+                runs: Default::default(),
+                teams: Default::default(),
             });
             Ok(())
         })
@@ -56,12 +60,28 @@ pub fn run() {
             env_commands::env_prepare,
             env_commands::env_export,
             env_commands::env_import,
+            team_commands::team_state,
+            team_commands::team_start,
+            team_commands::team_say,
+            team_commands::team_stop,
+            team_commands::team_logs,
+            team_commands::team_file_diff,
+            team_commands::team_apply,
+            team_commands::team_reset,
+            team_commands::team_resume,
+            team_commands::team_history,
+            team_commands::team_history_get,
+            team_commands::team_history_logs,
+            run_commands::run_state,
             run_commands::run_plans,
-            run_commands::run_plan,
-            run_commands::run_task,
-            run_commands::run_diff,
+            run_commands::run_make_plan,
+            run_commands::run_load_plan,
+            run_commands::run_start,
+            run_commands::run_stop,
+            run_commands::run_logs,
+            run_commands::run_file_diff,
             run_commands::run_apply,
-            run_commands::run_discard,
+            run_commands::run_reset,
             knowledge_commands::kb_list,
             knowledge_commands::kb_get,
             knowledge_commands::kb_save,

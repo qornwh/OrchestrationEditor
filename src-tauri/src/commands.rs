@@ -18,6 +18,10 @@ pub struct AppState {
     pub settings_path: std::path::PathBuf,
     /// 앱 데이터 폴더 (%LOCALAPPDATA%\<앱 ID>). 개인 문서는 docs/ 아래
     pub data_dir: std::path::PathBuf,
+    /// 프로젝트별 실행 상태 (키: 소문자 프로젝트 경로)
+    pub runs: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::run::session::RunHandle>>>,
+    /// 프로젝트별 팀 실행 상태 (키: 소문자 프로젝트 경로)
+    pub teams: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::team::TeamHandle>>>,
 }
 
 /// 명령 오류는 화면에 문자열로 전달한다.

@@ -9,6 +9,8 @@
 
 pub mod engine;
 pub mod plan;
+pub mod planner;
+pub mod session;
 
 use std::path::Path;
 
@@ -151,6 +153,64 @@ pub fn task_prompt(plan: &Plan, task: &PlanTask) -> String {
          git commit은 하지 마세요. 분석 대상 바이너리는 실행하지 마세요.\n",
     );
     p
+}
+
+/// stream-json 한 줄에 세션 ID가 있으면 꺼낸다 (system init, result 줄에 들어 있다).
+pub fn session_id_of(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v.get("session_id").and_then(|s| s.as_str()).map(String::from)
+}
+
+/// Claude가 사용량 한도(구독 한도, Agent SDK 크레딧 소진, 요청 속도 제한)에 걸려 끝났는지 본다.
+/// 걸렸으면 화면에 보여 줄 한 줄(리셋 시각 등 Claude가 준 문장)을 돌려준다.
+///
+/// 한도로 멈춘 것은 실패가 아니다 (기획서 10장). 팀 루프는 이 경우 바로 멈추고,
+/// 사람이 한도가 풀린 뒤 "이어서 하기"로 같은 팀·같은 세션을 이어 간다.
+pub fn usage_limit(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let hit = lower.contains("usage limit")
+        || lower.contains("limit reached")
+        || lower.contains("hit your")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("credit balance")
+        || lower.contains("out of credits")
+        || lower.contains("quota")
+        || (lower.contains("limit") && lower.contains("reset"));
+    if !hit {
+        return None;
+    }
+    // "Claude AI usage limit reached|1736000000" 형태면 뒤의 숫자(리셋 시각)는 떼고 보여 준다
+    let line = text.lines().map(str::trim).find(|l| l.to_lowercase().contains("limit") || l.to_lowercase().contains("credit")).unwrap_or(text.trim());
+    let line = line.split('|').next().unwrap_or(line).trim();
+    Some(line.chars().take(200).collect())
+}
+
+/// `--resume`으로 넘긴 세션을 Claude가 찾지 못했는지 (세션 볼륨이 지워진 경우 등)
+pub fn resume_missing(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("no conversation found") || (lower.contains("session") && lower.contains("not found"))
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn detects_usage_limits() {
+        assert_eq!(usage_limit("Claude AI usage limit reached|1736000000").as_deref(), Some("Claude AI usage limit reached"));
+        assert!(usage_limit("You've hit your session limit · resets 3pm (Asia/Seoul)").is_some());
+        assert!(usage_limit("Credit balance is too low").is_some());
+        assert!(usage_limit("API Error: 429 rate_limit_error").is_some());
+        assert!(usage_limit("cargo test 통과, 12개").is_none());
+        assert!(usage_limit("").is_none());
+    }
+
+    #[test]
+    fn detects_missing_session() {
+        assert!(resume_missing("No conversation found with session ID: abc"));
+        assert!(!resume_missing("ok"));
+    }
 }
 
 /// `claude --output-format stream-json` 한 줄을 화면용 기록으로 바꾼다.

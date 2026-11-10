@@ -140,10 +140,46 @@ export interface PlanInfo {
   problem: string | null;
 }
 
-export interface PlanView {
-  file: string;
-  plan: Plan;
-  tasks: { id: string; container: string; state: string | null }[];
+export type Phase = "idle" | "planning" | "planned" | "running" | "review" | "applied";
+export type TaskStatus = "waiting" | "running" | "done" | "failed" | "blocked" | "stopped";
+
+export interface TaskRun {
+  id: string;
+  title: string;
+  role: string;
+  deps: string[];
+  owns: string[];
+  done: string[];
+  status: TaskStatus;
+  started: number | null;
+  ended: number | null;
+  report: string;
+  merged: string[];
+  outside: string[];
+  error: string | null;
+}
+
+export interface ReviewFile {
+  status: "A" | "M" | "D";
+  path: string;
+}
+
+export interface RunState {
+  phase: Phase;
+  goal: string;
+  plan_file: string | null;
+  assumptions: string[];
+  goal_done: string[];
+  max_parallel: number;
+  started: number | null;
+  ended: number | null;
+  tasks: TaskRun[];
+  review: ReviewFile[];
+  applied: string[];
+  message: string | null;
+  stopped: boolean;
+  /** 실행 환경 이미지를 준비(불러오기·빌드)하는 중 */
+  preparing: boolean;
 }
 
 export interface RunEvent {
@@ -152,27 +188,70 @@ export interface RunEvent {
   text: string;
 }
 
-export interface ChangedFile {
-  status: "A" | "M" | "D";
-  path: string;
-  owned: boolean;
-  protected: boolean;
-}
+// ---- 팀 (리더 고정 + 팀원 자율 협업) ----
 
-export interface TaskOutcome {
+export type TeamPhase = "idle" | "running" | "waiting_user" | "review" | "applied";
+export type MemberStatus = "idle" | "working" | "failed";
+export type MsgKind = "say" | "assign" | "report" | "direct" | "user" | "question" | "verdict" | "system";
+
+export interface Member {
+  name: string;
+  role: string;
+  can_write: boolean;
+  color: number;
+  status: MemberStatus;
   task: string;
-  container: string;
-  exit_code: number | null;
-  timed_out: boolean;
-  report: string;
-  files: ChangedFile[];
-  diff: string;
-  diff_truncated: boolean;
+  turns: number;
 }
 
-export interface ApplyReport {
+export interface ChatMessage {
+  id: number;
+  at: number;
+  from: string;
+  to: string | null;
+  kind: MsgKind;
+  text: string;
+  files: string[];
+  actions: string[];
+  /** 몇 번째 라운드에 나온 말인지 (작업 흐름 그림의 순서) */
+  round: number;
+  /** 팀원 보고일 때 턴을 어떻게 끝냈는지 */
+  outcome: "ok" | "partial" | "failed" | "limit" | null;
+}
+
+export interface TeamState {
+  phase: TeamPhase;
+  goal: string;
+  round: number;
+  max_rounds: number;
+  max_parallel: number;
+  leader_working: boolean;
+  members: Member[];
+  messages: ChatMessage[];
+  question: string | null;
+  preparing: boolean;
+  started: number | null;
+  ended: number | null;
+  stopped: boolean;
+  review: ReviewFile[];
   applied: string[];
-  skipped: [string, string][];
+  message: string | null;
+  /** 사용량 한도로 멈췄으면 그 안내 */
+  limit: string | null;
+}
+
+/** 지난 실행 목록의 한 줄 */
+export interface HistoryItem {
+  id: string;
+  goal: string;
+  started: number | null;
+  ended: number | null;
+  rounds: number;
+  members: string[];
+  messages: number;
+  stopped: boolean;
+  limit: string | null;
+  applied: number;
 }
 
 // ---- 지식베이스 ----
@@ -251,12 +330,31 @@ export const api = {
   preflight: (path: string) => invoke<PreflightReport>("preflight_check", { path }),
   projectClose: (path: string) => invoke<AppSettings>("project_close", { path }),
 
+  teamState: (project: string) => invoke<TeamState>("team_state", { project }),
+  teamStart: (project: string, goal: string) => invoke<TeamState>("team_start", { project, goal }),
+  teamSay: (project: string, text: string) => invoke<TeamState>("team_say", { project, text }),
+  teamStop: (project: string) => invoke<TeamState>("team_stop", { project }),
+  teamLogs: (project: string, who: string) => invoke<RunEvent[]>("team_logs", { project, who }),
+  teamFileDiff: (project: string, path: string) => invoke<string>("team_file_diff", { project, path }),
+  teamApply: (project: string, paths: string[]) => invoke<TeamState>("team_apply", { project, paths }),
+  teamReset: (project: string) => invoke<TeamState>("team_reset", { project }),
+  /** 지난 실행 목록 (새로 시작하거나 처음으로 돌아갈 때 보관한 것, 최근 것부터) */
+  teamHistory: (project: string) => invoke<HistoryItem[]>("team_history", { project }),
+  teamHistoryGet: (project: string, id: string) => invoke<TeamState>("team_history_get", { project, id }),
+  teamHistoryLogs: (project: string, id: string, who: string) => invoke<RunEvent[]>("team_history_logs", { project, id, who }),
+  /** 멈춘 팀을 같은 팀원·대화·작업본으로 이어서 돌린다. note는 리더에게 함께 전할 말 */
+  teamResume: (project: string, note: string | null) => invoke<TeamState>("team_resume", { project, note }),
+
+  runState: (project: string) => invoke<RunState>("run_state", { project }),
   runPlans: (project: string) => invoke<PlanInfo[]>("run_plans", { project }),
-  runPlan: (project: string, file: string) => invoke<PlanView>("run_plan", { project, file }),
-  runTask: (project: string, file: string, task: string) => invoke<TaskOutcome>("run_task", { project, file, task }),
-  runDiff: (project: string, file: string, task: string) => invoke<TaskOutcome>("run_diff", { project, file, task }),
-  runApply: (project: string, file: string, task: string, paths: string[]) => invoke<ApplyReport>("run_apply", { project, file, task, paths }),
-  runDiscard: (file: string, task: string) => invoke<void>("run_discard", { file, task }),
+  runMakePlan: (project: string, goal: string, feedback: string | null) => invoke<RunState>("run_make_plan", { project, goal, feedback }),
+  runLoadPlan: (project: string, file: string) => invoke<RunState>("run_load_plan", { project, file }),
+  runStart: (project: string) => invoke<RunState>("run_start", { project }),
+  runStop: (project: string) => invoke<RunState>("run_stop", { project }),
+  runLogs: (project: string, task: string) => invoke<RunEvent[]>("run_logs", { project, task }),
+  runFileDiff: (project: string, path: string) => invoke<string>("run_file_diff", { project, path }),
+  runApply: (project: string, paths: string[]) => invoke<RunState>("run_apply", { project, paths }),
+  runReset: (project: string) => invoke<RunState>("run_reset", { project }),
 
   envStatus: (project: string) => invoke<EnvStatus>("env_status", { project }),
   envPrepare: (project: string) => invoke<EnvStatus>("env_prepare", { project }),

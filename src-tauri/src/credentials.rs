@@ -78,6 +78,7 @@ pub struct CredentialInfo {
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 
+#[derive(Clone)]
 pub struct CredentialStore {
     dir: PathBuf,
 }

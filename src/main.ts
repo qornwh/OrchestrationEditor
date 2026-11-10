@@ -4,7 +4,7 @@ import { initAppSettings, renderAppSettings } from "./appsettings";
 import { initContainers, refreshTasks } from "./containers";
 import { initEnvironment, renderEnvironment } from "./environment";
 import { initKnowledge, renderKnowledge } from "./knowledge";
-import { initRun, renderRun } from "./run";
+import { initTeam, renderTeam } from "./team";
 import { $ } from "./dom";
 import { refreshEngine } from "./engine";
 import { runPreflight, initPreflight } from "./preflight";
@@ -19,7 +19,7 @@ function initNav() {
   onShow((view) => {
     if (view === "preflight") void runPreflight();
     if (view === "knowledge") void renderKnowledge();
-    if (view === "run") void renderRun();
+    if (view === "run") void renderTeam();
     if (view === "app") void renderAppSettings();
     if (view === "containers") {
       void refreshTasks();
@@ -35,10 +35,11 @@ window.addEventListener("DOMContentLoaded", async () => {
   initContainers();
   initEnvironment();
   initKnowledge();
-  initRun();
+  initTeam();
   initAppSettings();
   initWizard();
-  show("project");
+  // 앱을 열면 실행 탭(목표 입력)부터 보여준다
+  show("run");
   void refreshEngine();
 
   state.app = await api.appSettingsGet();

@@ -168,7 +168,7 @@ function rolesSection(s: ProjectSettings): HTMLElement {
     "fieldset",
     { className: "section" },
     el("legend", {}, "역할 ", badge("roles")),
-    el("p", { className: "hint" }, "파일 수정을 끈 역할은 리뷰어처럼 읽기만 합니다. 지금은 Claude만 실행할 수 있습니다. 역할마다 받을 문서는 '지식' 탭에서 정합니다."),
+    el("p", { className: "hint" }, "여기 역할은 리더가 필요할 때 투입하는 팀원용입니다. 리더는 항상 있는 고정 역할이라 여기에 넣지 않습니다. 파일 수정을 끈 역할은 리뷰 담당처럼 읽고 확인만 하며, 리더가 끝났다고 할 때 최종 확인을 맡습니다. 역할마다 받을 문서는 '지식' 탭에서 정합니다."),
     body,
     add,
   );

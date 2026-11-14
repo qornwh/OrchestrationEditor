@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
-use crate::run::RunEvent;
+use crate::run::{RunEvent, Usage};
 use crate::run::engine::ReviewFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +48,8 @@ pub enum MemberStatus {
     Idle,
     Working,
     Failed,
+    /// 사용량 한도에 걸려 턴을 마치지 못함 (실패가 아니라 한도가 풀리면 이어서 하면 된다)
+    Limited,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,9 +69,15 @@ pub struct Member {
     /// 받은 뒤 아직 전하지 않은 메시지
     #[serde(skip)]
     pub inbox: Vec<String>,
-    /// 컨테이너 작업 ID (team-<프로젝트 해시>-m<번호>)
-    #[serde(skip)]
+    /// 컨테이너 작업 ID (team-<프로젝트 해시>-m<번호>). 작업 컨테이너 탭이 팀원 이름을 붙일 때 쓴다
+    #[serde(default)]
     pub container: String,
+    /// 이 팀원이 지금까지 쓴 토큰 (모든 턴 합계)
+    #[serde(default)]
+    pub usage: Usage,
+    /// 지금 턴을 시작한 시각 (일하는 중일 때만)
+    #[serde(default)]
+    pub turn_started: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +119,30 @@ pub struct ChatMessage {
     /// 팀원 보고일 때 턴을 어떻게 끝냈는지: ok, partial(중간 저장), failed, limit(사용량 한도)
     #[serde(default)]
     pub outcome: Option<String>,
+    /// 이 말을 만든 턴의 토큰 사용량 (리더의 말, 팀원 보고)
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+/// 리더가 토큰이 필요한 외부 도구를 붙이려 할 때 사람에게 묻는 것.
+/// 사람이 할 일은 둘뿐이다: 연결을 허용할지 정하고, 없는 토큰 값을 넣는다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingSetup {
+    pub servers: Vec<PendingServer>,
+    /// 앱에 아직 저장되지 않은 비밀값 이름
+    pub missing_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingServer {
+    pub name: String,
+    /// 주소 또는 실행 명령 한 줄
+    pub summary: String,
+    pub why: String,
+    /// 이 서버에 넘기는 비밀값 이름
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +173,12 @@ pub struct TeamState {
     /// 리더의 Claude 세션. 팀이 멈췄다가 "이어서 하기"로 다시 돌 때 같은 대화를 이어 간다
     #[serde(skip)]
     pub leader_session: Option<String>,
+    /// 리더가 지금까지 쓴 토큰 (모든 턴 합계)
+    pub leader_usage: Usage,
+    /// 리더가 지금 턴을 시작한 시각 (생각하는 중일 때만)
+    pub leader_started: Option<u64>,
+    /// 사람의 허용을 기다리는 외부 도구 연결 (기다리는 동안만)
+    pub pending_setup: Option<PendingSetup>,
 }
 
 impl Default for TeamState {
@@ -164,6 +202,9 @@ impl Default for TeamState {
             message: None,
             limit: None,
             leader_session: None,
+            leader_usage: Usage::default(),
+            leader_started: None,
+            pending_setup: None,
         }
     }
 }
@@ -182,12 +223,22 @@ impl TeamState {
             actions: vec![],
             round: self.round,
             outcome: None,
+            usage: None,
         });
         id
     }
 
     pub fn member_mut(&mut self, name: &str) -> Option<&mut Member> {
         self.members.iter_mut().find(|m| m.name == name)
+    }
+
+    /// 팀 전체가 쓴 토큰 (리더 + 모든 팀원)
+    pub fn total_usage(&self) -> Usage {
+        let mut u = self.leader_usage;
+        for m in &self.members {
+            u.add(&m.usage);
+        }
+        u
     }
 }
 
@@ -230,6 +281,8 @@ pub struct TeamHandle {
     pub cancel: AtomicBool,
     /// 사람이 보낸 말 (리더의 다음 턴에 전한다)
     pub user_inbox: Mutex<Vec<String>>,
+    /// 외부 도구 연결을 허용할지에 대한 사람의 답 (기다리는 루프가 꺼내 간다)
+    pub setup_answer: Mutex<Option<bool>>,
     /// 사람의 말이나 중지 요청이 오면 기다리던 루프를 깨운다
     pub wake: tokio::sync::Notify,
     /// 사람·팀원별 실시간 기록 (화면에서 팀원을 누르면 보여 준다)
@@ -325,6 +378,9 @@ pub struct HistoryItem {
     pub stopped: bool,
     pub limit: Option<String>,
     pub applied: usize,
+    /// 팀 전체가 쓴 토큰과 비용 환산값
+    pub tokens: u64,
+    pub cost_usd: f64,
 }
 
 /// history 폴더의 지난 실행들 (최근 것부터)
@@ -345,6 +401,8 @@ pub fn list_history(dir: &std::path::Path) -> Vec<HistoryItem> {
             stopped: s.stopped,
             limit: s.limit.clone(),
             applied: s.applied.len(),
+            tokens: s.total_usage().total(),
+            cost_usd: s.total_usage().cost_usd,
         });
     }
     out.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
@@ -362,6 +420,7 @@ impl TeamHandle {
             state: Mutex::new(TeamState::default()),
             cancel: AtomicBool::new(false),
             user_inbox: Mutex::new(vec![]),
+            setup_answer: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             logs: Mutex::new(HashMap::new()),
             staging_lock: tokio::sync::Mutex::new(()),
@@ -381,6 +440,7 @@ impl TeamHandle {
                 s.leader_working = false;
                 s.preparing = false;
                 s.question = None;
+                s.pending_setup = None;
                 s.stopped = true;
                 s.ended = Some(crate::run::session::now());
                 for m in &mut s.members {
@@ -551,6 +611,8 @@ mod tests {
                 session: Some("m-1".into()),
                 inbox: vec!["IR 담당: 타입 바꿈".into()],
                 container: "team-abc-m1".into(),
+                usage: Usage { output: 10, ..Usage::default() },
+                turn_started: None,
             });
         });
         // 앱이 다시 켜진 것처럼 파일에서 되살린다
@@ -577,8 +639,15 @@ mod tests {
             session: Some("secret-session".into()),
             inbox: vec!["x".into()],
             container: "team-1-m1".into(),
+            usage: Usage::default(),
+            turn_started: None,
         };
         let json = serde_json::to_string(&m).unwrap();
-        assert!(!json.contains("secret-session") && !json.contains("team-1-m1"));
+        assert!(!json.contains("secret-session") && !json.contains("\"x\""));
+        // 컨테이너 ID는 비밀이 아니고, 작업 컨테이너 탭이 팀원 이름을 붙이는 데 쓴다
+        assert!(json.contains("team-1-m1"));
+        // 컨테이너 ID가 없던 예전 기록도 읽힌다
+        let old: Member = serde_json::from_str(r#"{"name":"a","role":"worker","can_write":true,"color":1,"status":"limited","task":"","turns":0}"#).unwrap();
+        assert_eq!((old.container.as_str(), old.status), ("", MemberStatus::Limited));
     }
 }

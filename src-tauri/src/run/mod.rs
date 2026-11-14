@@ -48,9 +48,12 @@ pub struct RunEvent {
     pub text: String,
 }
 
-/// 역할이 받을 문서인가 (역할이 비어 있으면 모두가 받는다)
+/// 이 자리(leader / worker / reviewer)가 받을 문서인가.
+/// 받을 자리가 비어 있거나, 예전 역할 이름(developer 등)만 적혀 있어 자리와 맞는 게 없으면 모두가 받는다.
 pub fn doc_for_role(d: &DocSummary, role: &str) -> bool {
-    d.problem.is_none() && (d.meta.roles.is_empty() || d.meta.roles.iter().any(|r| r == role))
+    use crate::settings::project::SEATS;
+    let seats: Vec<&String> = d.meta.roles.iter().filter(|r| SEATS.contains(&r.as_str())).collect();
+    d.problem.is_none() && (seats.is_empty() || seats.iter().any(|r| *r == role))
 }
 
 /// /home/agent 아래에 둘 파일 (상대 경로, 내용)
@@ -74,6 +77,25 @@ pub fn agent_home_files(store: &Store, role: &str) -> Vec<(String, String)> {
             }
         }
     }
+    // 참고 문서는 필요할 때만 읽는 자료라, 무엇이 있는지 모르면 아예 열어 보지 않는다.
+    // 그래서 제목·설명·대략의 크기를 목록으로 알려 준다 (본문은 넣지 않아 토큰을 아낀다).
+    let refs: Vec<&DocSummary> = docs.iter().filter(|d| d.meta.mode == Mode::Reference).collect();
+    if !refs.is_empty() {
+        claude_md.push_str("\n# 참고 문서 목록 (/home/agent/docs/)\n맡은 일과 관련된 문서가 있으면 코드를 뒤지기 전에 먼저 읽는다.\n");
+        for d in refs {
+            let desc = if d.meta.description.trim().is_empty() { String::new() } else { format!(" — {}", d.meta.description.trim().replace('\n', " ")) };
+            claude_md.push_str(&format!("- `docs/{}.md` {}{desc} (약 {}토큰)\n", d.id, d.meta.title, d.tokens));
+        }
+    }
+    // 연결된 외부 도구(MCP). 설정이 틀렸으면 연결되지 않으므로 알리지 않는다
+    let servers = store.team.parent().and_then(|orch| orch.parent()).and_then(|p| crate::settings::mcp::load(p).ok().flatten()).map(|(_, names)| names).unwrap_or_default();
+    claude_md.push_str("\n# 외부 도구 (MCP)\n");
+    if servers.is_empty() {
+        claude_md.push_str("- 연결된 외부 도구가 없다.\n");
+    } else {
+        claude_md.push_str(&format!("- 연결된 MCP 서버: {}. 도구 이름은 `mcp__<서버>__<도구>` 꼴이다. 맡은 일에 도움이 되면 스스로 쓴다.\n", servers.join(", ")));
+    }
+    claude_md.push_str("- 여기에 없는 외부 도구가 필요하면 리더에게 이름과 이유를 알린다. 리더가 연결하고, 토큰이 필요하면 앱이 사람에게 값만 받는다. 토큰을 직접 찾거나 지어내지 않는다.\n");
     files.push((".claude/CLAUDE.md".to_string(), claude_md));
 
     for d in docs.iter().filter(|d| d.meta.mode == Mode::Skill) {
@@ -155,6 +177,81 @@ pub fn task_prompt(plan: &Plan, task: &PlanTask) -> String {
     p
 }
 
+/// Claude 한 턴(또는 여러 턴 합계)의 토큰 사용량. stream-json의 result 줄에서 읽는다.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// 캐시되지 않은 입력 토큰
+    pub input: u64,
+    /// 캐시에 새로 쓴 입력 토큰
+    pub cache_write: u64,
+    /// 캐시에서 읽은 입력 토큰 (세션을 이어 갈수록 커진다)
+    pub cache_read: u64,
+    pub output: u64,
+    /// Claude가 알려 준 비용 (API 요금 기준 환산값, 구독 계정이면 실제 청구액이 아니다)
+    pub cost_usd: f64,
+    /// 모델을 부른 횟수 (도구 호출마다 한 번씩 는다)
+    pub calls: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, o: &Usage) {
+        self.input += o.input;
+        self.cache_write += o.cache_write;
+        self.cache_read += o.cache_read;
+        self.output += o.output;
+        self.cost_usd += o.cost_usd;
+        self.calls += o.calls;
+    }
+
+    /// 입력(캐시 포함) + 출력 토큰 합계
+    pub fn total(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read + self.output
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0 && self.cost_usd == 0.0
+    }
+
+    /// 기록에 남길 한 줄 (예: "토큰 1.2M (입력 3k · 캐시 읽기 1.1M · 캐시 쓰기 80k · 출력 12k) · 약 $1.84")
+    pub fn summary(&self) -> String {
+        format!(
+            "토큰 {} (입력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 출력 {}) · 약 ${:.2}",
+            short_count(self.total()),
+            short_count(self.input),
+            short_count(self.cache_read),
+            short_count(self.cache_write),
+            short_count(self.output),
+            self.cost_usd
+        )
+    }
+}
+
+fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// stream-json의 result 줄에서 사용량을 꺼낸다 (다른 줄이면 None).
+pub fn usage_of(line: &str) -> Option<Usage> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("result") {
+        return None;
+    }
+    let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(|x| x.as_u64()).unwrap_or(0);
+    Some(Usage {
+        input: n("input_tokens"),
+        cache_write: n("cache_creation_input_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        output: n("output_tokens"),
+        cost_usd: v.get("total_cost_usd").and_then(|c| c.as_f64()).unwrap_or(0.0),
+        calls: v.get("num_turns").and_then(|c| c.as_u64()).unwrap_or(0),
+    })
+}
+
 /// stream-json 한 줄에 세션 ID가 있으면 꺼낸다 (system init, result 줄에 들어 있다).
 pub fn session_id_of(line: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
@@ -222,7 +319,18 @@ pub fn parse_stream_line(task: &str, line: &str) -> Vec<RunEvent> {
     match v.get("type").and_then(|t| t.as_str()) {
         Some("system") if v.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
             let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("?");
-            vec![ev("info", format!("세션 시작 (모델 {model})"))]
+            let mut out = vec![ev("info", format!("세션 시작 (모델 {model})"))];
+            // 외부 도구(MCP)가 실제로 붙었는지: 설정만 있고 연결에 실패한 서버를 기록에서 바로 알 수 있게
+            let servers: Vec<(String, String)> = v
+                .get("mcp_servers")
+                .and_then(|m| m.as_array())
+                .map(|a| a.iter().filter_map(|s| Some((s.get("name")?.as_str()?.to_string(), s.get("status")?.as_str()?.to_string()))).collect())
+                .unwrap_or_default();
+            for (name, status) in servers {
+                let ok = status == "connected";
+                out.push(ev(if ok { "info" } else { "error" }, if ok { format!("외부 도구 {name} 연결됨") } else { format!("외부 도구 {name} 연결 실패 ({status})") }));
+            }
+            out
         }
         Some("assistant") => {
             let content = v.pointer("/message/content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
@@ -241,7 +349,8 @@ pub fn parse_stream_line(task: &str, line: &str) -> Vec<RunEvent> {
             let text = v.get("result").and_then(|r| r.as_str()).unwrap_or("").to_string();
             let secs = v.get("duration_ms").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
             let mut out = vec![ev(if is_error { "error" } else { "result" }, text)];
-            out.push(ev("info", format!("턴 종료 · {secs:.0}초")));
+            let used = usage_of(line).filter(|u| !u.is_empty()).map(|u| format!(" · {}", u.summary())).unwrap_or_default();
+            out.push(ev("info", format!("턴 종료 · {secs:.0}초{used}")));
             out
         }
         _ => vec![],
@@ -356,16 +465,37 @@ mod tests {
         };
         save("코딩 규칙", Mode::Always, &[], "# 입력\n- 패닉 금지");
         save("리뷰 전용", Mode::Always, &["reviewer"], "리뷰어만");
-        save("add-sample", Mode::Skill, &["developer"], "절차");
+        save("add-sample", Mode::Skill, &["worker"], "절차");
+        save("예전 역할 문서", Mode::Always, &["architect"], "예전 문서");
         save("호출 규약", Mode::Reference, &[], "표");
-        let files = agent_home_files(&store, "developer");
+        let files = agent_home_files(&store, "worker");
         let get = |p: &str| files.iter().find(|(path, _)| path == p).map(|(_, c)| c.clone());
         let claude = get(".claude/CLAUDE.md").unwrap();
         assert!(claude.contains("## 코딩 규칙") && claude.contains("### 입력") && claude.contains("패닉 금지"));
-        assert!(!claude.contains("리뷰어만"), "다른 역할 문서는 빠져야 함");
+        assert!(!claude.contains("리뷰어만"), "다른 자리 문서는 빠져야 함");
+        assert!(claude.contains("예전 문서"), "예전 역할 이름만 적힌 문서는 모두가 받음");
         let skill = get(".claude/skills/add-sample/SKILL.md").unwrap();
         assert!(skill.starts_with("---\nname: add-sample\ndescription: \"add-sample\"\n---"));
         assert!(get("docs/호출-규약.md").unwrap().contains("표"));
+        assert!(claude.contains("참고 문서 목록") && claude.contains("`docs/호출-규약.md` 호출 규약"), "참고 문서는 목록으로 알려 줌");
+        assert!(claude.contains("연결된 외부 도구가 없다"));
+        crate::settings::mcp::save(&d.path().join("p"), r#"{"mcpServers":{"github":{"url":"https://x"}}}"#).unwrap();
+        let claude = agent_home_files(&store, "worker").into_iter().find(|(p, _)| p == ".claude/CLAUDE.md").unwrap().1;
+        assert!(claude.contains("연결된 MCP 서버: github"));
+    }
+
+    #[test]
+    fn usage_is_read_from_result_line() {
+        let line = r#"{"type":"result","is_error":false,"result":"끝","duration_ms":1000,"num_turns":7,"total_cost_usd":1.5,"usage":{"input_tokens":100,"cache_creation_input_tokens":2000,"cache_read_input_tokens":1200000,"output_tokens":900}}"#;
+        let u = usage_of(line).unwrap();
+        assert_eq!((u.input, u.cache_write, u.cache_read, u.output, u.calls), (100, 2000, 1_200_000, 900, 7));
+        assert_eq!(u.total(), 1_203_000);
+        assert!(parse_stream_line("t", line)[1].text.contains("토큰 1.20M") && u.summary().contains("약 $1.50"));
+        assert!(usage_of(r#"{"type":"assistant"}"#).is_none());
+        let mut sum = Usage::default();
+        sum.add(&u);
+        sum.add(&u);
+        assert_eq!((sum.output, sum.cost_usd), (1800, 3.0));
     }
 
     #[test]
@@ -383,6 +513,9 @@ mod tests {
         assert_eq!(r[0].kind, "result");
         assert!(r[1].text.contains("61초"));
         assert_eq!(parse_stream_line("t1", "plain")[0].kind, "info");
+        let init = parse_stream_line("t1", r#"{"type":"system","subtype":"init","model":"m","mcp_servers":[{"name":"docs","status":"connected"},{"name":"gh","status":"failed"}]}"#);
+        assert_eq!(init.iter().map(|e| e.kind).collect::<Vec<_>>(), ["info", "info", "error"]);
+        assert!(init[2].text.contains("gh 연결 실패"));
         assert!(parse_stream_line("t1", r#"{"type":"user"}"#).is_empty());
     }
 

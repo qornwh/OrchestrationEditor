@@ -16,6 +16,10 @@ use super::naming::{LABEL_MANAGED, LABEL_PREFIX, LABEL_TASK, TaskId};
 pub const WORKSPACE_DIR: &str = "/workspace";
 /// CLI 세션·설정이 남는 위치 (resume용).
 pub const AGENT_HOME_DIR: &str = "/home/agent";
+/// 팀 공유 메모리가 붙는 위치. 같은 프로젝트의 팀 컨테이너가 모두 같은 볼륨을 본다 (노트·공유 산출물).
+pub const TEAM_DIR: &str = "/team";
+/// 팀 공유 메모리 볼륨 이름 접두사. 이 접두사로 시작하는 앱 볼륨만 공유로 붙일 수 있다.
+pub const MEMORY_VOLUME_PREFIX: &str = "oe-memory-";
 /// 인증 파일을 메모리에만 두는 위치 (tmpfs). 볼륨에 남지 않는다.
 pub const SECRETS_DIR: &str = "/run/oe-secrets";
 /// 컨테이너 실행 사용자. 기본 템플릿 이미지는 이 UID/GID로 /workspace와 /home/agent를 만들어 둬야 한다.
@@ -84,6 +88,9 @@ pub struct TaskContainerSpec {
     /// 비밀값이 아닌 환경변수만. 토큰은 exec 시점에만 넣는다.
     pub env: Vec<(String, String)>,
     pub extra_labels: BTreeMap<String, String>,
+    /// 여러 컨테이너가 함께 쓰는 팀 메모리 볼륨 (`oe-memory-…`). 있으면 /team에 붙인다.
+    /// 호스트 경로가 아니라 앱이 만든 Docker 볼륨만 받는다.
+    pub shared_volume: Option<String>,
 }
 
 impl TaskContainerSpec {
@@ -95,6 +102,7 @@ impl TaskContainerSpec {
             limits: ResourceLimits::default(),
             env: Vec::new(),
             extra_labels: BTreeMap::new(),
+            shared_volume: None,
         }
     }
 }
@@ -106,6 +114,11 @@ pub fn validate(spec: &TaskContainerSpec, policy: &ImagePolicy) -> Result<(), Do
     validate_image(&spec.image, policy)?;
     validate_network(&spec.network)?;
     validate_limits(&spec.limits)?;
+    if let Some(v) = &spec.shared_volume {
+        if !is_memory_volume_name(v) {
+            return Err(DockerError::Policy(format!("공유 볼륨 이름이 올바르지 않습니다: {v:?}")));
+        }
+    }
     for (name, _) in &spec.env {
         validate_env_name(name)?;
         let upper = name.to_ascii_uppercase();
@@ -143,6 +156,14 @@ fn has_sha256_digest(image: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// 팀 메모리 볼륨 이름인지 (`oe-memory-` + 소문자·숫자·`-`). 다른 볼륨이나 호스트 경로를 붙이지 못하게 좁게 받는다.
+pub fn is_memory_volume_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.strip_prefix(MEMORY_VOLUME_PREFIX).is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
 }
 
 fn validate_network(network: &NetworkPolicy) -> Result<(), DockerError> {
@@ -209,10 +230,16 @@ pub fn build_create_body(spec: &TaskContainerSpec) -> ContainerCreateBody {
         cap_drop: Some(vec!["ALL".into()]),
         security_opt: Some(vec!["no-new-privileges:true".into()]),
         network_mode: Some(spec.network.mode()),
-        mounts: Some(vec![
-            volume(spec.task_id.workspace_volume(), WORKSPACE_DIR),
-            volume(spec.task_id.home_volume(), AGENT_HOME_DIR),
-        ]),
+        mounts: Some({
+            let mut m = vec![
+                volume(spec.task_id.workspace_volume(), WORKSPACE_DIR),
+                volume(spec.task_id.home_volume(), AGENT_HOME_DIR),
+            ];
+            if let Some(v) = &spec.shared_volume {
+                m.push(volume(v.clone(), TEAM_DIR));
+            }
+            m
+        }),
         tmpfs: Some(HashMap::from([(
             SECRETS_DIR.to_string(),
             format!("rw,noexec,nosuid,size=1m,mode=0700,uid={AGENT_UID},gid={AGENT_GID}"),
@@ -325,6 +352,23 @@ mod tests {
         let labels = body.labels.as_ref().unwrap();
         assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
         assert_eq!(labels.get(LABEL_TASK).map(String::as_str), Some("t1"));
+    }
+
+    #[test]
+    fn memory_volume_is_mounted_at_team_dir_only_when_valid() {
+        assert!(is_memory_volume_name("oe-memory-32d751"));
+        for bad in ["oe-memory-", "memory-32d751", "oe-t1-home", "oe-memory-../x", "oe-memory-A1", "C:/data"] {
+            assert!(!is_memory_volume_name(bad), "{bad}");
+        }
+        let mut s = spec();
+        s.shared_volume = Some("/var/run/docker.sock".into());
+        assert!(validate(&s, &ImagePolicy::default()).is_err(), "호스트 경로는 공유 볼륨으로 붙일 수 없다");
+        s.shared_volume = Some("oe-memory-32d751".into());
+        let mounts = build_create_body(&s).host_config.unwrap().mounts.unwrap();
+        let team = mounts.iter().find(|m| m.target.as_deref() == Some(TEAM_DIR)).expect("/team 마운트");
+        assert_eq!(team.typ, Some(MountType::VOLUME));
+        assert_eq!(team.source.as_deref(), Some("oe-memory-32d751"));
+        assert!(build_create_body(&spec()).host_config.unwrap().mounts.unwrap().iter().all(|m| m.target.as_deref() != Some(TEAM_DIR)));
     }
 
     #[test]

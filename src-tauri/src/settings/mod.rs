@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod detect;
+pub mod mcp;
 pub mod preflight;
 pub mod project;
 

@@ -2,8 +2,9 @@
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
-import { api, errorText, type DocMeta, type DocMode, type DocScope, type DocSummary, type KbOverview } from "./api";
+import { api, errorText, type DocMeta, type DocMode, type DocScope, type DocSummary, type KbOverview, SEATS } from "./api";
 import { $, busy, el, setMsg } from "./dom";
+import { renderMemory } from "./memory";
 import { current, state } from "./state";
 
 const MODES: { mode: DocMode; label: string; short: string; desc: string }[] = [
@@ -45,6 +46,7 @@ function projectPath(): string | null {
 export async function renderKnowledge() {
   const path = projectPath();
   const list = $("kb-list");
+  void renderMemory(path);
   if (!path) {
     overview = null;
     list.replaceChildren(el("p", { className: "muted small" }, "먼저 왼쪽에서 프로젝트를 여세요."));
@@ -125,7 +127,7 @@ function docItem(d: DocSummary): HTMLElement {
       "span",
       { className: "kb-sub" },
       ...tags,
-      el("span", { className: "muted" }, d.meta.roles.length ? d.meta.roles.join(", ") : "모든 역할"),
+      el("span", { className: "muted" }, d.meta.roles.length ? d.meta.roles.map((r) => SEATS.find((s) => s.id === r)?.label ?? r).join(", ") : "모든 자리"),
       el("span", { className: "muted" }, `약 ${d.tokens.toLocaleString()} 토큰`),
     ),
   );
@@ -187,7 +189,7 @@ function renderEditor() {
         el(
           "p",
           { className: "muted small" },
-          "팀 문서는 저장소의 .orchestration/docs/에 저장돼 git으로 공유되고, 개인 문서는 이 PC에만 저장됩니다. 실행할 때 모든 작업 컨테이너가 /docs에서 읽기 전용으로 봅니다.",
+          "팀 문서는 프로젝트의 .orchestration/docs/에 저장돼 프로젝트 폴더와 함께 옮겨 다니고, 개인 문서는 이 PC에만 저장됩니다. 실행할 때 '항상'은 CLAUDE.md로, '절차'는 skill로, '참고'는 /home/agent/docs/ 아래 파일로 들어가며 에이전트에게는 참고 문서의 제목·설명 목록을 함께 알려 줍니다. 절차(skill)는 직접 쓰지 않아도 팀이 일하다가 반복되는 절차를 스스로 만들어 넣습니다 (출처가 '팀이 작성'인 문서).",
         ),
       ),
     );
@@ -210,20 +212,18 @@ function renderEditor() {
   );
   modes.setAttribute("role", "radiogroup");
 
-  const roleNames = state.project?.settings.roles.map((r) => r.name).filter(Boolean) ?? [];
+  // 받을 자리는 팀의 고정 자리(리더·작업자·리뷰) 중에서 고른다
   const roles = el(
     "div",
     { className: "checks" },
-    ...(roleNames.length
-      ? roleNames.map((name) => {
-          const cb = el("input", { type: "checkbox", checked: e.meta.roles.includes(name) });
-          cb.addEventListener("change", () => {
-            e.meta.roles = cb.checked ? [...e.meta.roles, name] : e.meta.roles.filter((r) => r !== name);
-            touch();
-          });
-          return el("label", { className: "check" }, cb, name);
-        })
-      : [el("span", { className: "muted small" }, "프로젝트 설정에 역할이 없습니다")]),
+    ...SEATS.map((seat) => {
+      const cb = el("input", { type: "checkbox", checked: e.meta.roles.includes(seat.id) });
+      cb.addEventListener("change", () => {
+        e.meta.roles = cb.checked ? [...e.meta.roles, seat.id] : e.meta.roles.filter((r) => r !== seat.id);
+        touch();
+      });
+      return el("label", { className: "check" }, cb, seat.label);
+    }),
   );
 
   const scope = el(
@@ -247,6 +247,14 @@ function renderEditor() {
 
   const save = el("button", { type: "button", className: "primary", textContent: e.id ? "저장" : "만들기" });
   save.addEventListener("click", () => busy(save, saveDoc));
+  save.title = "저장 (Ctrl+S)";
+  // 편집기 안에서 Ctrl+S로 저장. onkeydown에 덮어써서 편집기를 다시 그려도 처리기가 하나만 남는다
+  box.onkeydown = (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && !save.disabled) {
+      ev.preventDefault();
+      save.click();
+    }
+  };
   const del = el("button", { type: "button", className: "danger", textContent: "삭제" });
   del.hidden = !e.id;
   del.addEventListener("click", () => busy(del, deleteDoc));
@@ -255,7 +263,7 @@ function renderEditor() {
     el("div", { className: "kb-editor-head" }, el("h2", {}, e.id ? "문서 편집" : "새 문서"), el("div", { className: "head-actions" }, del, save)),
     field("제목", title),
     el("div", { className: "field" }, el("div", { className: "field-label" }, el("span", { className: "label-text" }, "방식")), modes),
-    el("div", { className: "field" }, el("div", { className: "field-label" }, el("span", { className: "label-text" }, "받을 역할")), roles, el("div", { className: "hint" }, "아무것도 고르지 않으면 모든 역할이 받습니다")),
+    el("div", { className: "field" }, el("div", { className: "field-label" }, el("span", { className: "label-text" }, "받을 자리")), roles, el("div", { className: "hint" }, "아무것도 고르지 않으면 모든 자리가 받습니다")),
     el("div", { className: "grid3" }, field("위치", scope), field("기준일", asOf, "오래되면 '최신성 미확인'으로 표시"), field("출처", source)),
     field("요약", desc),
     field("본문", body),

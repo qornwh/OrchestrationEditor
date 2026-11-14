@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::SettingsError;
-use crate::credentials::Provider;
 
 pub const SETTINGS_DIR: &str = ".orchestration";
 pub const PROJECT_FILE: &str = "project.toml";
@@ -52,26 +51,69 @@ pub enum MergeMode {
 pub struct Policy {
     pub protected: Vec<String>,
     pub merge: MergeMode,
+    /// 리뷰 담당의 최종 확인을 통과하면 사람이 누르지 않아도 결과를 프로젝트에 반영한다.
+    /// 실행 중에 사람이 직접 고친 파일은 덮어쓰지 않고 남겨 둔다
+    pub auto_apply: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { protected: vec![ALWAYS_PROTECTED.into(), ".git/**".into()], merge: MergeMode::Branch }
+        Self { protected: vec![ALWAYS_PROTECTED.into(), ".git/**".into()], merge: MergeMode::Branch, auto_apply: false }
     }
 }
 
+// ---- 팀의 고정 자리 ----
+// 예전에는 프로젝트마다 역할 목록(developer, architect …)을 짰지만, 역할 이름은 리더에게 주는 이름표일 뿐
+// 실제 동작은 리더의 지시가 정했다. 그래서 자리를 셋으로 고정하고, 자리마다 쓸 모델만 고른다.
+
+/// 리더: 판단과 지시만 한다 (읽기 전용, 항상 있음)
+pub const LEADER_SEAT: &str = "leader";
+/// 작업자: 코드를 고친다. 리더가 "로더 담당"처럼 이름을 붙여 필요한 만큼 투입한다
+pub const WORKER_SEAT: &str = "worker";
+/// 리뷰: 최종 확인만 한다 (읽기 전용)
+pub const REVIEWER_SEAT: &str = "reviewer";
+pub const SEATS: [&str; 3] = [LEADER_SEAT, WORKER_SEAT, REVIEWER_SEAT];
+
+/// 팀이 쓸 Claude 모델. `model` 하나로 팀 전체를 정하고, 필요한 자리만 따로 바꾼다.
+/// 값은 `claude --model`에 그대로 넘긴다 (opus, sonnet, haiku, 전체 모델 ID 등).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Role {
-    pub name: String,
-    pub provider: Provider,
-    pub can_write: bool,
+pub struct TeamSeats {
+    /// 팀 공통 모델. 빈 값이면 계정 기본 모델
+    pub model: String,
+    /// 자리별 모델. 빈 값이면 팀 공통 모델을 따른다
+    pub leader_model: String,
+    pub worker_model: String,
+    pub reviewer_model: String,
 }
 
-impl Default for Role {
+impl Default for TeamSeats {
+    /// 기본은 팀 전체 Opus 하나로 통일 (자리별로 따로 바꾸지 않음)
     fn default() -> Self {
-        Self { name: String::new(), provider: Provider::Claude, can_write: true }
+        Self { model: "opus".into(), leader_model: String::new(), worker_model: String::new(), reviewer_model: String::new() }
     }
+}
+
+impl TeamSeats {
+    /// 자리에 맞는 모델: 자리 값 → 팀 공통 값 → 없음(계정 기본). 예전 실행의 역할 이름(developer 등)은 작업자로 본다
+    pub fn model_for(&self, seat: &str) -> Option<&str> {
+        let own = match seat {
+            LEADER_SEAT => &self.leader_model,
+            REVIEWER_SEAT => &self.reviewer_model,
+            _ => &self.worker_model,
+        };
+        [own.trim(), self.model.trim()].into_iter().find(|m| !m.is_empty())
+    }
+
+    /// 검사용: 설정에 적힌 모든 모델 값 (화면에 보일 이름, 값)
+    pub fn models(&self) -> [(&'static str, &str); 4] {
+        [("팀 공통", &self.model), ("리더", &self.leader_model), ("작업자", &self.worker_model), ("리뷰", &self.reviewer_model)]
+    }
+}
+
+/// 모델 이름에 쓸 수 있는 글자인지 (명령줄 인자로 넘기므로 좁게 허용)
+pub fn is_model_name(s: &str) -> bool {
+    s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '[' | ']'))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -93,7 +135,8 @@ pub struct ProjectSettings {
     pub project: ProjectInfo,
     pub environment: Environment,
     pub policy: Policy,
-    pub roles: Vec<Role>,
+    /// 팀 자리별 모델 (예전 `[[roles]]` 항목은 읽을 때 무시한다)
+    pub team: TeamSeats,
     #[serde(skip_serializing_if = "Meta::is_empty")]
     pub meta: Meta,
 }
@@ -122,9 +165,11 @@ impl ProjectSettings {
             list.retain(|s| !s.is_empty());
             list.dedup();
         }
-        for role in &mut self.roles {
-            role.name = role.name.trim().to_string();
+        for m in [&mut self.team.model, &mut self.team.leader_model, &mut self.team.worker_model, &mut self.team.reviewer_model] {
+            *m = m.trim().to_string();
         }
+        // 역할 목록을 없앴으므로 예전 "확인 안 함" 표시도 지운다
+        self.meta.unconfirmed.retain(|f| f != "roles");
         self.meta.unconfirmed.sort();
         self.meta.unconfirmed.dedup();
     }
@@ -204,13 +249,13 @@ network = ["registry.npmjs.org"]
 memory = "2GiB"
 cpus = 1.5
 
+[team]
+worker_model = "claude-sonnet-5-5"
+
+# 예전 형식의 역할 목록은 무시된다
 [[roles]]
 name = "backend"
 provider = "claude"
-
-[[roles]]
-name = "reviewer"
-can_write = false
 "#;
 
     #[test]
@@ -218,10 +263,16 @@ can_write = false
         let s = ProjectSettings::parse(SAMPLE).unwrap();
         assert_eq!(s.project.name, "shop-api");
         assert_eq!(s.environment.cpus, 1.5);
-        assert_eq!(s.roles.len(), 2);
-        assert_eq!(s.roles[1].provider, Provider::Claude);
-        assert!(!s.roles[1].can_write);
+        assert_eq!(s.team.worker_model, "claude-sonnet-5-5");
+        assert_eq!(s.team.model, "opus", "빠진 값은 기본값");
+        assert_eq!(s.team.model_for(LEADER_SEAT), Some("opus"), "자리 값이 없으면 팀 공통 모델");
+        assert_eq!(s.team.model_for(WORKER_SEAT), Some("claude-sonnet-5-5"), "자리 값이 있으면 그 값");
+        assert_eq!(s.team.model_for("developer"), Some("claude-sonnet-5-5"), "예전 역할 이름은 작업자");
+        let blank = TeamSeats { model: " ".into(), ..TeamSeats::default() };
+        assert_eq!(blank.model_for(LEADER_SEAT), None, "모두 비우면 계정 기본 모델");
+        assert!(is_model_name("claude-opus-5-5") && is_model_name("opus[1m]") && !is_model_name("opus; rm -rf /"));
         assert_eq!(s.policy.merge, MergeMode::Branch);
+        assert!(!s.policy.auto_apply, "자동 반영은 켜야만 동작");
     }
 
     #[test]

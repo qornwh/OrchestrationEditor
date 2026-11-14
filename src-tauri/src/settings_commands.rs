@@ -164,6 +164,7 @@ pub async fn preflight_check(state: State<'_, AppState>, path: String) -> CmdRes
         docker_reachable,
         saved_providers: &saved_providers,
         credentials_inside_project,
+        has_dockerfile: crate::docker::env::has_dockerfile(&dir),
     });
     if !saved {
         issues.insert(
@@ -177,4 +178,63 @@ pub async fn preflight_check(state: State<'_, AppState>, path: String) -> CmdRes
     }
     let ready = !issues.iter().any(|i| i.level == preflight::Level::Block);
     Ok(PreflightReport { ready, saved, issues })
+}
+
+// ---- 외부 도구 (MCP) ----
+
+/// 프로젝트 설정 화면의 MCP 칸에 보여 줄 것
+#[derive(Debug, Serialize)]
+pub struct McpView {
+    /// 설정 원문 (.orchestration/mcp.json). 없으면 빈 문자열
+    pub raw: String,
+    pub file: String,
+    /// 연결할 서버 이름
+    pub servers: Vec<String>,
+    /// 설정에 적힌 `${이름}` 가운데 앱에 값이 저장되지 않은 것
+    pub missing_secrets: Vec<String>,
+    /// 파일이 있지만 읽지 못했으면 그 이유 (이 경우 팀은 MCP 없이 돈다)
+    pub problem: Option<String>,
+}
+
+fn mcp_view(state: &AppState, dir: &Path) -> McpView {
+    use crate::settings::mcp;
+    let file = mcp::mcp_file(dir);
+    let raw = std::fs::read_to_string(&file).unwrap_or_default();
+    let (servers, problem) = match mcp::load(dir) {
+        Ok(Some((_, names))) => (names, None),
+        Ok(None) => (vec![], None),
+        Err(e) => (vec![], Some(e.to_string())),
+    };
+    let saved: Vec<String> = state.credentials.extra_all().into_iter().map(|(n, _)| n).collect();
+    let missing_secrets = mcp::secret_refs(&raw).into_iter().filter(|n| !saved.contains(n)).collect();
+    McpView { raw, file: file.display().to_string(), servers, missing_secrets, problem }
+}
+
+#[tauri::command]
+pub fn mcp_get(state: State<'_, AppState>, path: String) -> CmdResult<McpView> {
+    Ok(mcp_view(&state, &project_dir(&path)?))
+}
+
+/// MCP 설정을 저장한다. 빈 문자열이면 파일을 지운다. 문법이 틀리면 저장하지 않는다.
+#[tauri::command]
+pub fn mcp_save(state: State<'_, AppState>, path: String, raw: String) -> CmdResult<McpView> {
+    let dir = project_dir(&path)?;
+    crate::settings::mcp::save(&dir, &raw)?;
+    Ok(mcp_view(&state, &dir))
+}
+
+/// 외부 도구용 비밀값 목록 (값은 가려서 준다)
+#[tauri::command]
+pub fn secrets_list(state: State<'_, AppState>) -> Vec<crate::credentials::ExtraSecretInfo> {
+    state.credentials.extra_list()
+}
+
+#[tauri::command]
+pub fn secret_save(state: State<'_, AppState>, name: String, secret: String) -> CmdResult<crate::credentials::ExtraSecretInfo> {
+    Ok(state.credentials.extra_save(name.trim(), &secret)?)
+}
+
+#[tauri::command]
+pub fn secret_delete(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    Ok(state.credentials.extra_delete(name.trim())?)
 }

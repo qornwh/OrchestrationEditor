@@ -79,17 +79,7 @@ fn logger(app: &AppHandle, project: &str) -> Arc<dyn Fn(RunEvent) + Send + Sync>
     })
 }
 
-/// 이 프로젝트의 팀 컨테이너(리더, 팀원)를 모두 지운다.
-/// `keep_sessions`가 true면 볼륨(/home/agent의 Claude 세션)은 남겨 "이어서 하기"에서 같은 대화를 이어 간다.
-async fn remove_team_containers(docker: &DockerManager, project_dir: &Path, keep_sessions: bool) {
-    let mut names = vec![runner::leader_container(project_dir)];
-    names.extend((1..=10).map(|i| runner::member_container(project_dir, i)));
-    for n in names {
-        if let Ok(tid) = TaskId::parse(&n) {
-            let _ = docker.remove_task(&tid, !keep_sessions).await;
-        }
-    }
-}
+use runner::remove_team_containers;
 
 /// 팀 루프에 넘길 실행 재료를 만든다 (시작·이어서 하기 공통).
 fn driver(app: &AppHandle, state: &AppState, project: &str, dir: PathBuf, goal: String, docker: DockerManager) -> TeamDriver {
@@ -140,11 +130,8 @@ pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: Str
     if busy(&h.snapshot()) {
         return Err(RunError::Invalid("팀이 이미 일하는 중입니다".into()).into());
     }
-    let settings = engine::load_settings(&dir)?;
+    engine::load_settings(&dir)?;
     let docker = check_ready(&state).await?;
-    if !settings.roles.iter().any(|r| r.can_write) {
-        return Err(RunError::Invalid("파일을 고칠 수 있는 역할이 없습니다. 프로젝트 설정에서 역할을 추가하세요".into()).into());
-    }
 
     // 지난 실행의 컨테이너와 세션을 정리하고, 프로젝트를 팀 작업본으로 새로 복사한다
     remove_team_containers(&docker, &dir, false).await;
@@ -153,6 +140,9 @@ pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: Str
         std::fs::remove_dir_all(&staging).map_err(|e| RunError::Invalid(format!("이전 작업본을 지우지 못했습니다: {e}")))?;
     }
     engine::copy_tree(&dir, &staging)?;
+    // 기준점: 팀이 시작할 때의 프로젝트. 사람이 그 뒤에 고친 파일을 알아보는 데 쓴다
+    let protected = engine::load_settings(&dir).map(|p| p.policy.protected).unwrap_or_default();
+    runner::save_base(&state.data_dir, &dir, &runner::content_hashes(&dir, &protected));
 
     let app_settings = AppSettings::load(&state.settings_path).unwrap_or_default();
     h.cancel.store(false, Ordering::SeqCst);
@@ -240,6 +230,21 @@ pub fn team_say(app: AppHandle, state: State<'_, AppState>, project: String, tex
     Ok(s)
 }
 
+/// 리더가 붙이려는 외부 도구(토큰을 넘기는 MCP 서버)를 허용하거나 거절한다.
+/// 토큰 값은 화면이 먼저 토큰 저장소에 저장한 뒤 이 명령을 부른다 (값은 대화 기록에 남지 않는다).
+#[tauri::command]
+pub fn team_setup_answer(state: State<'_, AppState>, project: String, allow: bool) -> CmdResult<TeamState> {
+    let h = handle(&state, &project);
+    if h.snapshot().pending_setup.is_none() {
+        return Err(RunError::Invalid("허용을 기다리는 외부 도구가 없습니다".into()).into());
+    }
+    if let Ok(mut a) = h.setup_answer.lock() {
+        *a = Some(allow);
+    }
+    h.wake.notify_waiters();
+    Ok(h.snapshot())
+}
+
 /// 멈춘다. 일하던 컨테이너는 바로 정지하고, 지금까지 합친 결과로 확인 단계로 간다.
 #[tauri::command]
 pub async fn team_stop(state: State<'_, AppState>, project: String) -> CmdResult<TeamState> {
@@ -279,7 +284,10 @@ pub async fn team_apply(app: AppHandle, state: State<'_, AppState>, project: Str
     if s.phase != TeamPhase::Review {
         return Err(RunError::Invalid("반영할 결과가 없습니다".into()).into());
     }
-    let done = engine::apply_review(&runner::staging_dir(&state.data_dir, &dir), &dir, &s.review, &paths)?;
+    let staging = runner::staging_dir(&state.data_dir, &dir);
+    let done = engine::apply_review(&staging, &dir, &s.review, &paths)?;
+    let protected = engine::load_settings(&dir).map(|p| p.policy.protected).unwrap_or_default();
+    runner::mark_applied(&state.data_dir, &dir, &staging, &done, &protected);
     if let Ok(docker) = manager(&state) {
         remove_team_containers(&docker, &dir, true).await;
     }
@@ -336,4 +344,55 @@ pub fn team_history_get(state: State<'_, AppState>, project: String, id: String)
 pub fn team_history_logs(state: State<'_, AppState>, project: String, id: String, who: String) -> CmdResult<Vec<RunEvent>> {
     let dir = history_path(&state, &project, &id)?;
     Ok(crate::team::read_logs(&dir.join(crate::team::LOGS_FILE)).remove(&who).unwrap_or_default())
+}
+
+// ---- 프로젝트 메모리 ----
+
+/// 프로젝트 메모리 화면에 보이는 것
+#[derive(Serialize)]
+pub struct ProjectMemory {
+    /// 팀 노트 (/team/notes.md의 앱 쪽 원본)
+    pub notes: String,
+    /// 노트가 저장된 폴더 (앱 데이터 안)
+    pub dir: String,
+    /// 공유 산출물이 쌓이는 Docker 볼륨 이름
+    pub volume: String,
+    /// 팀이 일하는 중이면 고칠 수 없다 (턴이 끝날 때마다 볼륨의 노트로 덮이므로)
+    pub locked: bool,
+}
+
+#[tauri::command]
+pub fn memory_get(state: State<'_, AppState>, project: String) -> CmdResult<ProjectMemory> {
+    let dir = project_dir(&project)?;
+    Ok(ProjectMemory {
+        notes: runner::read_notes(&state.data_dir, &dir),
+        dir: runner::memory_dir(&dir).display().to_string(),
+        volume: runner::memory_volume(&dir),
+        locked: busy(&handle(&state, &project).snapshot()),
+    })
+}
+
+/// 사람이 고친 노트를 저장한다. 다음 실행을 시작할 때 팀의 공유 볼륨에 들어간다.
+#[tauri::command]
+pub fn memory_save(state: State<'_, AppState>, project: String, notes: String) -> CmdResult<()> {
+    let dir = project_dir(&project)?;
+    if busy(&handle(&state, &project).snapshot()) {
+        return Err(RunError::Invalid("팀이 일하는 중에는 노트를 고칠 수 없습니다. 끝난 뒤에 고치세요".into()).into());
+    }
+    runner::write_notes(&dir, &notes).map_err(|e| RunError::Invalid(format!("노트를 저장하지 못했습니다: {e}")))?;
+    Ok(())
+}
+
+/// 공유 산출물(/team/cache 등)을 비운다: 팀 컨테이너를 지우고(세션은 남김) 메모리 볼륨을 지운다.
+/// 노트는 앱 쪽 원본이 남아 있어 다음 실행 때 다시 들어간다.
+#[tauri::command]
+pub async fn memory_clear_cache(state: State<'_, AppState>, project: String) -> CmdResult<()> {
+    let dir = project_dir(&project)?;
+    if busy(&handle(&state, &project).snapshot()) {
+        return Err(RunError::Invalid("팀이 일하는 중에는 비울 수 없습니다. 먼저 중지하세요".into()).into());
+    }
+    let docker = manager(&state)?;
+    remove_team_containers(&docker, &dir, true).await;
+    docker.remove_memory_volume(&runner::memory_volume(&dir)).await.map_err(RunError::from)?;
+    Ok(())
 }

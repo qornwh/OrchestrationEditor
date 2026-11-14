@@ -10,7 +10,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 
-import { api, errorText, type ChatMessage, type HistoryItem, type Member, type RunEvent, type TeamState } from "./api";
+import { api, errorText, type ChatMessage, type HistoryItem, type Member, type PendingSetup, type RunEvent, type TeamSeats, type TeamState, type Usage, SEATS } from "./api";
 import { $, busy, el } from "./dom";
 import { drawFlow } from "./flow";
 import { current, state } from "./state";
@@ -32,8 +32,63 @@ let lastError: string | null = null;
 let focused: string | null = null;
 const logs = new Map<string, RunEvent[]>();
 let ticker: number | undefined;
+/** 바로 전에 그린 단계 (실행 중 → 끝남으로 바뀌는 순간을 알아채려고) */
+let lastPhase: TeamState["phase"] | null = null;
 
 const projectPath = () => state.project?.path ?? null;
+
+// ---- 토큰 사용량 ----
+
+const NO_USAGE: Usage = { input: 0, cache_write: 0, cache_read: 0, output: 0, cost_usd: 0, calls: 0 };
+
+function addUsage(a: Usage, b?: Usage | null): Usage {
+  if (!b) return a;
+  return {
+    input: a.input + b.input,
+    cache_write: a.cache_write + b.cache_write,
+    cache_read: a.cache_read + b.cache_read,
+    output: a.output + b.output,
+    cost_usd: a.cost_usd + b.cost_usd,
+    calls: a.calls + b.calls,
+  };
+}
+
+const tokenTotal = (u: Usage) => u.input + u.cache_write + u.cache_read + u.output;
+
+function shortCount(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1_000_000).toFixed(2)}M`;
+}
+
+/** "토큰 1.20M · 약 $1.84" (기록이 없으면 빈 문자열) */
+function usageText(u?: Usage | null): string {
+  if (!u || (tokenTotal(u) === 0 && u.cost_usd === 0)) return "";
+  return `토큰 ${shortCount(tokenTotal(u))} · 약 $${u.cost_usd.toFixed(2)}`;
+}
+
+/** 마우스를 올리면 보이는 내역 */
+function usageDetail(u: Usage): string {
+  return `새 입력 ${shortCount(u.input)} · 캐시 읽기 ${shortCount(u.cache_read)} · 캐시 쓰기 ${shortCount(u.cache_write)} · 출력 ${shortCount(u.output)} · 모델 호출 ${u.calls}번\n비용은 API 요금 기준 환산값입니다 (구독 계정이면 실제 청구액이 아닙니다)`;
+}
+
+function usageChip(u?: Usage | null): HTMLElement | null {
+  const text = usageText(u);
+  if (!text || !u) return null;
+  return el("span", { className: "usage-chip num", title: usageDetail(u) }, text);
+}
+
+function teamUsage(t: TeamState): Usage {
+  return t.members.reduce((sum, m) => addUsage(sum, m.usage), addUsage(NO_USAGE, t.leader_usage));
+}
+
+/** 지금 무엇을 하는지: 그 에이전트의 가장 최근 명령·파일 작업 한 줄 */
+function lastAction(name: string): string {
+  const list = logs.get(name);
+  if (!list) return "";
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === "tool") return list[i].text;
+  return "";
+}
 
 // ---- 공통 ----
 
@@ -46,9 +101,31 @@ function message(text: string | null) {
 function since(start: number | null, end: number | null) {
   if (!start) return "";
   const sec = Math.max(0, (end ?? Date.now() / 1000) - start);
-  const m = Math.floor(sec / 60);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
   const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, "0")}`;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  // 한 시간이 넘으면 "179:24" 대신 "2:59:24"처럼 시간을 따로 보여 준다
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+/** "You've hit your 5-hour limit · resets 4am (UTC)" 같은 Claude 안내를
+ *  "5시간 한도 · 오후 1:00에 풀림"처럼 이 PC 시각으로 바꾼다. 모르는 모양이면 그대로 둔다. */
+export function limitText(raw: string, after: number | null): string {
+  const kind = /(\d+)-hour/i.exec(raw)?.[1];
+  const label = kind ? `${kind}시간 사용량 한도` : /week/i.test(raw) ? "주간 사용량 한도" : "사용량 한도";
+  const m = /resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)/i.exec(raw);
+  if (!m) return `${label} (${raw})`;
+  let hour = Number(m[1]) % 12;
+  if (m[3].toLowerCase() === "pm") hour += 12;
+  // 멈춘 시각 다음에 오는 그 UTC 시각
+  const base = new Date((after ?? Date.now() / 1000) * 1000);
+  const at = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), hour, Number(m[2] ?? 0)));
+  if (at.getTime() <= base.getTime()) at.setUTCDate(at.getUTCDate() + 1);
+  const passed = at.getTime() <= Date.now();
+  const time = at.toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" });
+  const day = at.toDateString() === new Date().toDateString() ? "" : `${at.getMonth() + 1}월 ${at.getDate()}일 `;
+  return passed ? `${label} · ${day}${time}에 풀렸습니다` : `${label} · ${day}${time}에 풀림`;
 }
 
 function memberOf(name: string): Member | undefined {
@@ -74,7 +151,21 @@ function roleOf(name: string): string {
   if (name === LEADER) return "리더 · 고정";
   if (name === USER) return "사람";
   const m = memberOf(name);
-  return m ? `${m.role}${m.can_write ? "" : " · 읽기 전용"}` : "";
+  return m ? seatText(m.role, m.can_write) : "";
+}
+
+/** 팀원 자리를 사람이 읽는 이름으로 (예전 실행의 역할 이름은 그대로 보여 준다) */
+function seatText(role: string, canWrite: boolean): string {
+  const seat = SEATS.find((s) => s.id === role);
+  return `${seat ? seat.label : role}${canWrite ? "" : " · 읽기 전용"}`;
+}
+
+/** 모델 이름 표시 (비어 있으면 계정 기본) */
+/** 팀 모델 요약: 자리별로 바꾼 게 없으면 "Opus 통일", 있으면 자리마다 실제로 쓰는 모델 */
+function seatsText(t?: TeamSeats): string {
+  const base = t?.model.trim() || "계정 기본";
+  if (!t || SEATS.every((seat) => !t[seat.key].trim())) return `모델 ${base} (전체)`;
+  return SEATS.map((seat) => `${seat.label} ${t[seat.key].trim() || base}`).join(" · ");
 }
 
 // ---- 그리기 ----
@@ -98,8 +189,8 @@ export async function renderTeam() {
 async function renderContext(path: string) {
   try {
     const [kb, app] = await Promise.all([api.kbList(path), api.appSettingsGet()]);
-    const roles = (state.project?.settings.roles ?? []).map((r) => (r.can_write ? r.name : `${r.name}(리뷰)`)).join(", ");
-    $("team-context").textContent = `리더(고정) + 투입 가능한 역할: ${roles || "없음"} · 지식 문서 ${kb.docs.length}개 · 최대 ${app.run.max_rounds}라운드 · 동시 ${app.run.max_parallel}명`;
+    const t = state.project?.settings.team;
+    $("team-context").textContent = `팀: ${seatsText(t)} · 지식 문서 ${kb.docs.length}개 · 최대 ${app.run.max_rounds}라운드 · 동시 ${app.run.max_parallel}명`;
   } catch {
     $("team-context").textContent = "";
   }
@@ -132,7 +223,9 @@ function draw() {
     const say = $<HTMLInputElement>("team-say");
     say.disabled = !live && !done;
     say.placeholder =
-      t.phase === "waiting_user"
+      t.pending_setup
+        ? "위의 연결 요청에 답해 주세요 (팀에 할 말이 있으면 여기에)"
+        : t.phase === "waiting_user"
         ? "리더의 질문에 답해 주세요"
         : live
           ? "팀에 한마디 (리더가 다음 차례에 받습니다)"
@@ -143,8 +236,18 @@ function draw() {
     sayBtn.textContent = done ? "이어서 하기" : "보내기";
   }
   if (done) void drawReview();
+  // 팀이 막 멈췄으면 맨 위(결과 패널)로 올려 준다. 대화를 읽다가 내려가 있어도 결과를 놓치지 않게
+  if (done && (lastPhase === "running" || lastPhase === "waiting_user")) document.querySelector(".views")?.scrollTo({ top: 0, behavior: "smooth" });
+  lastPhase = past ? lastPhase : t.phase;
 
-  if (live && ticker === undefined) ticker = window.setInterval(() => team && ($("team-elapsed") && ($("team-elapsed").textContent = since(team.started, team.ended))), 1000);
+  // 1초마다: 전체 지난 시간과, 일하는 중인 카드의 턴 시간
+  if (live && ticker === undefined)
+    ticker = window.setInterval(() => {
+      if (!team) return;
+      const total = document.getElementById("team-elapsed");
+      if (total) total.textContent = since(team.started, team.ended);
+      document.querySelectorAll<HTMLElement>("[data-turn-start]").forEach((n) => (n.textContent = since(Number(n.dataset.turnStart), null)));
+    }, 1000);
   if (!live && ticker !== undefined) {
     window.clearInterval(ticker);
     ticker = undefined;
@@ -158,10 +261,72 @@ function drawTimeline() {
   const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
   box.replaceChildren(...t.messages.map(bubble));
   if (viewing) return;
+  if (t.pending_setup) box.append(setupPanel(t.pending_setup));
   if (t.leader_working) box.append(typing(LEADER, "생각하는 중"));
   for (const m of t.members.filter((m) => m.status === "working")) box.append(typing(m.name, "일하는 중"));
   if (t.preparing) box.append(el("div", { className: "sys-line" }, el("span", { className: "spinner" }), "실행 환경을 준비하는 중 (처음 한 번은 5~10분)"));
   if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+// 외부 도구 연결 요청: 팀이 스스로 정한 도구에 사람이 줄 것은 토큰 값과 허용뿐이다.
+// 화면이 다시 그려져도 적던 값이 사라지지 않게, 같은 요청이면 만들어 둔 칸을 그대로 쓴다.
+let setupEl: HTMLElement | null = null;
+let setupKey = "";
+
+function setupPanel(p: PendingSetup): HTMLElement {
+  const key = JSON.stringify(p);
+  if (setupEl && setupKey === key) return setupEl;
+  const inputs = new Map<string, HTMLInputElement>();
+  const msg = el("span", { className: "msg", role: "status" });
+  const allow = el("button", { type: "button", className: "primary", textContent: "연결 허용" });
+  const deny = el("button", { type: "button", textContent: "연결 안 함" });
+  const check = () => (allow.disabled = [...inputs.values()].some((i) => !i.value.trim()));
+  const fields = p.missing_secrets.map((name) => {
+    const input = el("input", { type: "password", placeholder: `${name} 값 붙여넣기`, autocomplete: "off" });
+    input.setAttribute("aria-label", `${name} 값`);
+    input.addEventListener("input", check);
+    inputs.set(name, input);
+    return el("label", { className: "setup-secret" }, el("span", { className: "mono" }, name), input);
+  });
+  check();
+  const answer = (ok: boolean, button: HTMLButtonElement) =>
+    busy(button, async () => {
+      const path = projectPath();
+      if (!path) return;
+      try {
+        // 값은 토큰 저장소에만 저장한다 (대화 기록에는 남지 않는다)
+        if (ok) for (const [name, input] of inputs) await api.secretSave(name, input.value);
+        setupEl = null;
+        await withState(api.teamSetupAnswer(path, ok));
+      } catch (e) {
+        setMsgText(msg, errorText(e));
+      }
+    });
+  allow.addEventListener("click", () => void answer(true, allow));
+  deny.addEventListener("click", () => void answer(false, deny));
+  setupKey = key;
+  setupEl = el(
+    "div",
+    { className: "setup-panel" },
+    el("strong", {}, "리더가 외부 도구 연결을 요청했습니다"),
+    ...p.servers.map((sv) =>
+      el(
+        "div",
+        { className: "setup-server" },
+        el("div", {}, el("span", { className: "mono" }, sv.name), el("span", { className: "muted small" }, ` · ${sv.summary}`)),
+        sv.why ? el("div", { className: "muted small" }, sv.why) : null,
+        el("div", { className: "muted small" }, `이 서버에 넘기는 값: ${sv.secrets.join(", ")}`),
+      ),
+    ),
+    ...(fields.length ? fields : [el("p", { className: "muted small" }, "필요한 값은 이미 저장되어 있습니다. 이 서버에 넘겨도 되는지만 정하면 됩니다.")]),
+    el("div", { className: "plan-actions" }, msg, deny, allow),
+  );
+  return setupEl;
+}
+
+function setMsgText(node: HTMLElement, text: string) {
+  node.textContent = text;
+  node.className = "msg error";
 }
 
 /** 작업 흐름 그림에서 칸을 누르면 대화 기록의 그 말로 이동해 잠깐 강조한다 */
@@ -202,6 +367,7 @@ function bubbleRow(m: ChatMessage): HTMLElement {
     m.to ? el("span", { className: "to" }, "→ ", el("span", { className: `who c-${colorKey(m.to)}` }, m.to)) : null,
     KIND_LABEL[m.kind] ? el("span", { className: `kind k-${m.kind}` }, KIND_LABEL[m.kind]!) : null,
     el("span", { className: "time" }, new Date(m.at * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" })),
+    usageChip(m.usage),
   );
   const body = el("div", { className: `bubble k-${m.kind} c-${colorKey(m.from)}` }, el("div", { className: "text" }, m.text));
   if (m.files.length) {
@@ -227,28 +393,75 @@ function drawSide() {
         ? t.round > t.max_rounds
           ? "마무리 판단 · 리더가 끝낼지 정하는 중" // 라운드를 다 쓴 뒤 리더의 마지막 턴
           : `라운드 ${t.round} / ${t.max_rounds}`
-        : t.stopped
-          ? "중지됨"
-          : "끝났습니다";
-  $("team-status").replaceChildren(el("strong", {}, status), el("span", { id: "team-elapsed", className: "muted" }, since(t.started, t.ended)));
+        : t.limit
+          ? "사용량 한도로 멈춤"
+          : t.stopped
+            ? "중지됨"
+            : t.phase === "applied"
+              ? "끝남 · 반영함"
+              : "끝났습니다";
+  const rounds = !live && !viewing && t.round ? ` · ${Math.min(t.round, t.max_rounds)} / ${t.max_rounds}라운드` : "";
+  // 한눈에 보는 요약: 지금 일하는 사람 수, 지금까지 합친 파일 수, 팀 전체 토큰
+  const working = t.members.filter((m) => m.status === "working").length + (t.leader_working ? 1 : 0);
+  const files = new Set(t.messages.flatMap((m) => m.files)).size;
+  const total = teamUsage(t);
+  const facts = [live ? `일하는 중 ${working}명` : "", `팀원 ${t.members.length}명`, `합친 파일 ${files}개`].filter(Boolean).join(" · ");
+  $("team-status").replaceChildren(
+    el("strong", { className: !live && !viewing && t.limit ? "warn-text" : "" }, status),
+    el("span", { className: "muted small" }, live ? "지난 시간 " : `걸린 시간 `, el("span", { id: "team-elapsed", className: "num" }, since(t.started, t.ended)), rounds),
+    el("span", { className: "muted small" }, facts),
+    ...(usageText(total) ? [el("span", { className: "muted small num", title: usageDetail(total) }, `팀 전체 ${usageText(total)}`)] : []),
+    ...(!live && !viewing && t.limit ? [el("span", { className: "muted small" }, limitText(t.limit, t.ended))] : []),
+  );
   $("team-stop").hidden = !live;
 
   const cards: HTMLElement[] = [
-    card(LEADER, "리더 · 고정", t.leader_working ? "working" : "idle", t.leader_working ? "다음 할 일을 정하는 중" : "팀원 보고를 기다림"),
-    ...t.members.map((m) => card(m.name, `${m.role}${m.can_write ? "" : " · 읽기 전용"}`, m.status, m.task)),
+    card(LEADER, "리더 · 고정", t.leader_working ? "working" : "idle", t.leader_working ? "다음 할 일을 정하는 중" : live ? "팀원 보고를 기다림" : "", {
+      usage: t.leader_usage,
+      started: live ? t.leader_started : null,
+    }),
+    ...t.members.map((m) => card(m.name, seatText(m.role, m.can_write), shownStatus(t, m), m.task, { usage: m.usage, started: live ? m.turn_started : null, turns: m.turns })),
   ];
-  if (!viewing && (t.preparing || logs.has("환경"))) cards.unshift(card("환경", "실행 환경", t.preparing ? "working" : "idle", t.preparing ? "이미지 준비 중" : "준비됨"));
+  if (!viewing && (t.preparing || logs.has("환경"))) cards.unshift(card("환경", "실행 환경", t.preparing ? "working" : "idle", t.preparing ? "이미지 준비 중" : "준비됨", {}));
   $("team-members").replaceChildren(...cards);
   drawAgentLog();
 }
 
-function card(name: string, role: string, status: string, task: string): HTMLElement {
-  const label = status === "working" ? "일하는 중" : status === "failed" ? "문제 있음" : "쉬는 중";
+/** 한도로 끊긴 팀원을 "문제 있음"이 아니라 "한도로 멈춤"으로 보여 준다.
+ *  예전 실행 기록은 상태가 failed로만 남아 있어서, 마지막 턴의 앱 안내("<이름>: 사용량 한도에 걸려…")로 알아본다. */
+function shownStatus(t: TeamState, m: Member): string {
+  if (m.status !== "failed") return m.status;
+  const last = [...t.messages].reverse().find((x) => x.from === SYSTEM && x.text.startsWith(`${m.name}: `));
+  return last?.text.includes("사용량 한도") ? "limited" : m.status;
+}
+
+interface CardExtra {
+  usage?: Usage;
+  /** 지금 턴을 시작한 시각 (일하는 중일 때) */
+  started?: number | null;
+  turns?: number;
+}
+
+function card(name: string, role: string, status: string, task: string, extra: CardExtra): HTMLElement {
+  const label = status === "working" ? "일하는 중" : status === "failed" ? "문제 있음" : status === "limited" ? "한도로 멈춤" : "쉬는 중";
+  const working = status === "working" && !viewing;
+  // 일하는 중이면: 이번 턴에 걸린 시간과 방금 실행한 명령 한 줄 (기록을 펼치지 않아도 무엇을 하는지 보이게)
+  const now = working ? lastAction(name) : "";
+  const meta = [extra.turns ? `${extra.turns}턴` : "", usageText(extra.usage)].filter(Boolean).join(" · ");
   const c = el(
     "button",
     { type: "button", className: `member-card${focused === name ? " active" : ""}` },
-    el("div", { className: "mc-top" }, name === "환경" ? el("span", { className: "avatar c-s" }, "⚙") : avatar(name), el("div", { className: "mc-name" }, el("strong", {}, name), el("span", { className: "muted small" }, role)), el("span", { className: `status st-${status}` }, label)),
+    el(
+      "div",
+      { className: "mc-top" },
+      name === "환경" ? el("span", { className: "avatar c-s" }, "⚙") : avatar(name),
+      el("div", { className: "mc-name" }, el("strong", {}, name), el("span", { className: "muted small" }, role)),
+      working && extra.started ? el("span", { className: "mc-timer num", dataset: { turnStart: String(extra.started) } }, since(extra.started, null)) : null,
+      el("span", { className: `status st-${status}` }, label),
+    ),
     task ? el("div", { className: "mc-task" }, task) : null,
+    working ? el("div", { className: "mc-now mono", dataset: { now: name } }, now || "시작하는 중…") : null,
+    meta ? el("div", { className: "mc-meta muted small num", title: extra.usage ? usageDetail(extra.usage) : "" }, meta) : null,
   );
   c.addEventListener("click", () => {
     focused = focused === name ? null : name;
@@ -315,12 +528,13 @@ async function drawHistory() {
   const rows = items.map((it) => {
     const badge = it.limit ? "한도로 멈춤" : it.stopped ? "중지됨" : it.applied ? `${it.applied}개 반영` : "끝남";
     const who = it.members.length ? ` (${it.members.slice(0, 4).join(", ")}${it.members.length > 4 ? " …" : ""})` : "";
+    const used = it.tokens ? ` · 토큰 ${shortCount(it.tokens)} · 약 $${it.cost_usd.toFixed(2)}` : "";
     const b = el(
       "button",
       { type: "button", className: "history-item" },
       el("div", { className: "hi-top" }, el("strong", {}, when(it.started)), el("span", { className: `hi-badge${it.limit ? " warn" : ""}` }, badge)),
       el("div", { className: "hi-goal" }, it.goal),
-      el("div", { className: "muted small" }, `${it.rounds}라운드 · 팀원 ${it.members.length}명${who} · 메시지 ${it.messages}개`),
+      el("div", { className: "muted small" }, `${it.rounds}라운드 · 팀원 ${it.members.length}명${who} · 메시지 ${it.messages}개${used}`),
     );
     b.addEventListener("click", () => busy(b, () => openHistory(it)));
     return b;
@@ -376,17 +590,25 @@ async function drawReview() {
   const resumeBtn = el("button", { type: "button", className: team.limit ? "primary" : "", textContent: "이어서 하기" });
   resumeBtn.addEventListener("click", () => busy(resumeBtn, () => resume()));
   const limitNote = team.limit
-    ? el("p", { className: "msg warn" }, `사용량 한도에 걸려 멈췄습니다 (${team.limit}). 한도가 풀린 뒤 '이어서 하기'를 누르면 같은 팀이 멈춘 곳부터 이어 갑니다.`)
+    ? el(
+        "p",
+        { className: "msg warn" },
+        `${limitText(team.limit, team.ended)}. 한도가 풀린 뒤 '이어서 하기'를 누르면 같은 팀이 멈춘 곳부터 이어 갑니다. 중간에 끊긴 팀원의 파일은 덜 된 코드일 수 있습니다.`,
+      )
     : null;
   if (team.phase === "applied") {
     const again = el("button", { type: "button", textContent: "새 목표" });
     again.addEventListener("click", () => void reset());
     resumeBtn.className = "primary";
+    // 반영이 끝난 뒤에는 한 줄짜리 요약: 왼쪽에 결과, 오른쪽에 다음 동작
     panel.replaceChildren(
-      el("div", { className: "panel-title" }, el("h2", {}, "반영했습니다")),
-      el("p", {}, `${team.applied.length}개 파일을 프로젝트에 반영했습니다. 팀이 일을 다 마치지 못했다면 이어서 할 수 있습니다.`),
+      el(
+        "div",
+        { className: "review-row" },
+        el("div", {}, el("h2", {}, "✓ 반영했습니다"), el("p", { className: "muted" }, `${team.applied.length}개 파일을 프로젝트에 반영했습니다. 팀이 일을 다 마치지 못했다면 이어서 할 수 있습니다.`)),
+        el("div", { className: "plan-actions" }, again, resumeBtn),
+      ),
       ...(limitNote ? [limitNote] : []),
-      el("div", { className: "plan-actions" }, again, resumeBtn),
     );
     return;
   }
@@ -409,10 +631,33 @@ async function drawReview() {
       }),
     );
     const label = f.status === "A" ? "추가" : f.status === "D" ? "삭제" : "수정";
-    return el("div", { className: "file-item" }, el("label", { className: "file-row" }, cb, el("span", { className: `fstat s-${f.status}` }, label), el("span", { className: "mono" }, f.path)), view, holder);
+    return el(
+      "div",
+      { className: "file-item" },
+      el("div", { className: "file-line" }, el("label", { className: "file-row" }, cb, el("span", { className: `fstat s-${f.status}` }, label), el("span", { className: "mono" }, f.path)), view),
+      holder,
+    );
   });
   const apply = el("button", { type: "button", className: "primary", textContent: "고른 파일을 프로젝트에 반영" });
   apply.disabled = team.review.length === 0;
+  // 파일이 많을 때를 위해: 모두 고르기/풀기와 지금 고른 개수. 버튼 글자에도 개수를 넣어 무엇을 반영할지 분명하게
+  const all = el("input", { type: "checkbox", checked: true });
+  const picked = el("span", { className: "muted small" });
+  const recount = () => {
+    const n = [...checks.values()].filter((c) => c.checked).length;
+    picked.textContent = `${n} / ${checks.size}개 고름`;
+    all.checked = n === checks.size;
+    all.indeterminate = n > 0 && n < checks.size;
+    apply.textContent = n ? `고른 파일 ${n}개 반영` : "고른 파일을 프로젝트에 반영";
+    apply.disabled = n === 0;
+  };
+  all.addEventListener("change", () => {
+    checks.forEach((c) => (c.checked = all.checked));
+    recount();
+  });
+  checks.forEach((c) => c.addEventListener("change", recount));
+  recount();
+  const pickBar = el("div", { className: "pick-bar" }, el("label", { className: "check" }, all, "모두"), picked);
   apply.addEventListener("click", () =>
     busy(apply, async () => {
       const path = projectPath();
@@ -427,10 +672,23 @@ async function drawReview() {
   discard.addEventListener("click", () => void reset());
   if (team.limit) apply.className = "";
   panel.replaceChildren(
-    el("div", { className: "panel-title" }, el("h2", {}, `팀이 바꾼 파일 ${team.review.length}개`)),
+    el(
+      "div",
+      { className: "panel-title" },
+      el("h2", {}, team.limit ? "사용량 한도로 멈췄습니다" : team.stopped ? "중지했습니다" : "팀이 일을 마쳤습니다"),
+      el("span", { className: "muted small" }, `라운드 ${Math.min(team.round, team.max_rounds)} / ${team.max_rounds} · 바뀐 파일 ${team.review.length}개`),
+    ),
     ...(limitNote ? [limitNote] : []),
-    el("p", { className: "muted" }, team.stopped ? "중지하기 전까지 팀이 합친 결과입니다." : "팀 작업본과 지금 프로젝트의 차이입니다. 확인하고 반영하세요. 반영한 뒤에도 이어서 할 수 있습니다."),
-    team.review.length ? el("div", { className: "file-list" }, ...rows) : el("p", { className: "muted" }, "바뀐 파일이 없습니다."),
+    el(
+      "p",
+      { className: "muted" },
+      team.limit
+        ? "아래는 멈추기 전까지 팀이 합친 결과입니다. 지금 반영해도 되고, 이어서 끝까지 하게 한 뒤 반영해도 됩니다."
+        : team.stopped
+          ? "중지하기 전까지 팀이 합친 결과입니다."
+          : "팀 작업본과 지금 프로젝트의 차이입니다. 확인하고 반영하세요. 반영한 뒤에도 이어서 할 수 있습니다.",
+    ),
+    ...(team.review.length ? [pickBar, el("div", { className: "file-list scroll" }, ...rows)] : [el("p", { className: "muted" }, "바뀐 파일이 없습니다.")]),
     el("div", { className: "plan-actions" }, discard, resumeBtn, apply),
   );
 }
@@ -485,6 +743,16 @@ export function initTeam() {
     }),
   );
 
+  // 목표 칸에서 Ctrl+Enter로 바로 맡긴다 (Enter만 누르면 줄바꿈)
+  $("team-goal").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      start.click();
+    }
+  });
+  // 대화 위 목표: 길면 세 줄로 접혀 있고 누르면 펼친다
+  $("team-goal-text").addEventListener("click", () => $("team-goal-text").classList.toggle("clamped"));
+
   $("team-say-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const input = $<HTMLInputElement>("team-say");
@@ -518,6 +786,11 @@ export function initTeam() {
     const list = logs.get(ev.task) ?? [];
     list.push(ev);
     logs.set(ev.task, list);
+    // 카드의 "지금 하는 일" 한 줄을 바로 바꾼다 (카드 전체를 다시 그리지 않는다)
+    if (ev.kind === "tool" && current === "run" && !viewing) {
+      const now = document.querySelector<HTMLElement>(`[data-now="${CSS.escape(ev.task)}"]`);
+      if (now) now.textContent = ev.text;
+    }
     if (focused === ev.task) {
       const box = document.querySelector<HTMLElement>(`[data-log="${CSS.escape(ev.task)}"]`);
       if (box) {

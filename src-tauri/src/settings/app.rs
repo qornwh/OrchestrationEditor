@@ -44,6 +44,9 @@ pub struct AppSettings {
     pub recent_projects: Vec<String>,
     /// 마지막으로 보던 프로젝트. 앱을 다시 켜면 이 탭을 연다.
     pub last_project: Option<String>,
+    /// 실행 환경 스냅샷(.tar)을 둘 폴더. 비어 있으면 앱 데이터 폴더의 `snapshots`.
+    /// 프로젝트마다 1GB가 넘을 수 있어 C 드라이브가 아닌 곳에 두고 싶을 때 바꾼다.
+    pub snapshot_dir: String,
 }
 
 const MAX_RECENT: usize = 12;
@@ -74,7 +77,19 @@ impl AppSettings {
         if !(1..=24 * 60).contains(&r.budget_minutes) {
             return Err(SettingsError::Invalid("예산(분)은 1~1440 사이여야 합니다".into()));
         }
+        let snap = self.snapshot_dir.trim();
+        if !snap.is_empty() && !Path::new(snap).is_absolute() {
+            return Err(SettingsError::Invalid("스냅샷 폴더는 D:\\vm 처럼 드라이브부터 적은 전체 경로여야 합니다".into()));
+        }
         Ok(())
+    }
+
+    /// 지금 쓰는 스냅샷 폴더 (설정이 비어 있으면 기본 위치)
+    pub fn snapshot_dir_in(&self, data_dir: &Path) -> PathBuf {
+        match self.snapshot_dir.trim() {
+            "" => default_snapshot_dir(data_dir),
+            s => PathBuf::from(s),
+        }
     }
 
     /// 탭이 없으면 맨 뒤에 추가하고, 있으면 순서를 그대로 둔다 (탭이 옮겨 다니지 않게).
@@ -102,6 +117,15 @@ pub fn app_settings_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("settings.toml")
 }
 
+pub fn default_snapshot_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("snapshots")
+}
+
+/// 앱 설정을 읽어 스냅샷 폴더를 정한다. 설정을 못 읽으면 기본 위치를 쓴다 (실행을 막지 않게).
+pub fn snapshot_dir_for(app_data_dir: &Path) -> PathBuf {
+    AppSettings::load(&app_settings_path(app_data_dir)).unwrap_or_default().snapshot_dir_in(app_data_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +143,18 @@ mod tests {
         assert_eq!(AppSettings::load(&path).unwrap(), s);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("confirm_before_run = \"plan_and_budget\""));
+    }
+
+    #[test]
+    fn snapshot_dir_defaults_and_must_be_absolute() {
+        let data = Path::new("C:/data");
+        let mut s = AppSettings::default();
+        assert_eq!(s.snapshot_dir_in(data), data.join("snapshots"));
+        s.snapshot_dir = "D:/vm".into();
+        assert_eq!(s.snapshot_dir_in(data), PathBuf::from("D:/vm"));
+        assert!(s.validate().is_ok());
+        s.snapshot_dir = "vm".into();
+        assert!(s.validate().is_err(), "상대 경로는 막아야 함");
     }
 
     #[test]

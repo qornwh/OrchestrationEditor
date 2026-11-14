@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use super::error::{DockerError, DockerResult, api_status};
 use super::naming::{LABEL_MANAGED, LABEL_TASK, LABEL_VOLUME_ROLE, TaskId};
-use super::spec::{self, AGENT_HOME_DIR, ImagePolicy, TaskContainerSpec, WORKSPACE_DIR};
+use super::spec::{self, AGENT_HOME_DIR, ImagePolicy, TEAM_DIR, TaskContainerSpec, WORKSPACE_DIR};
 use super::stats::{self, TaskStats};
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +52,8 @@ pub struct ExecRequest {
     /// 출력에서 가릴 추가 비밀값 (주입하지 않은 다른 공급자 토큰 등)
     pub redact: Vec<String>,
     pub working_dir: Option<String>,
+    /// 실행 사용자. None이면 컨테이너 기본 사용자(UID 1000). 앱 내부 준비 작업에서만 "0"(root)을 쓴다
+    pub user: Option<String>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
 }
@@ -64,6 +66,7 @@ impl ExecRequest {
             secret_env: Vec::new(),
             redact: Vec::new(),
             working_dir: None,
+            user: None,
             timeout: Duration::from_secs(60),
             max_output_bytes: 1024 * 1024,
         }
@@ -173,6 +176,9 @@ impl DockerManager {
 
         self.ensure_image(&spec.image).await?;
         self.ensure_task_volumes(&spec.task_id).await?;
+        if let Some(v) = &spec.shared_volume {
+            self.ensure_memory_volume(v).await?;
+        }
 
         let options = CreateContainerOptionsBuilder::new()
             .name(&spec.task_id.container_name())
@@ -184,7 +190,52 @@ impl DockerManager {
         self.docker.start_container(&created.id, None).await?;
 
         self.verify_workspace_writable(&spec.task_id).await?;
+        if spec.shared_volume.is_some() {
+            self.open_team_dir(&spec.task_id).await?;
+        }
         self.require_task(&spec.task_id).await
+    }
+
+    /// 팀 메모리 볼륨을 만든다 (이미 있으면 그대로). 작업 라벨 없이 앱 관리 라벨만 붙여, 팀원 컨테이너를 지워도 남는다.
+    pub async fn ensure_memory_volume(&self, name: &str) -> DockerResult<()> {
+        if !spec::is_memory_volume_name(name) {
+            return Err(DockerError::Policy(format!("공유 볼륨 이름이 올바르지 않습니다: {name:?}")));
+        }
+        let labels = HashMap::from([
+            (LABEL_MANAGED.to_string(), "true".to_string()),
+            (LABEL_VOLUME_ROLE.to_string(), "memory".to_string()),
+        ]);
+        self.docker
+            .create_volume(VolumeCreateRequest { name: Some(name.to_string()), labels: Some(labels), ..Default::default() })
+            .await?;
+        Ok(())
+    }
+
+    /// 팀 메모리 볼륨을 지운다 (공유 산출물 비우기). 쓰는 컨테이너가 있으면 Docker가 거절한다. 없으면 그대로 성공.
+    pub async fn remove_memory_volume(&self, name: &str) -> DockerResult<()> {
+        if !spec::is_memory_volume_name(name) {
+            return Err(DockerError::Policy(format!("공유 볼륨 이름이 올바르지 않습니다: {name:?}")));
+        }
+        let options = RemoveVolumeOptionsBuilder::new().force(false).build();
+        match self.docker.remove_volume(name, Some(options)).await {
+            Ok(()) => Ok(()),
+            Err(e) if api_status(&e) == Some(404) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 새 볼륨은 root 소유라 실행 사용자(UID 1000)가 쓸 수 없다. root로 한 번 열어 둔다 (/tmp처럼 1777).
+    /// 컨테이너는 모든 권한(capability)을 뺀 상태지만, 폴더 주인(root)이 권한을 바꾸는 데는 따로 권한이 필요 없다.
+    async fn open_team_dir(&self, task: &TaskId) -> DockerResult<()> {
+        let mut req = ExecRequest::new(vec!["sh".into(), "-c".into(), format!("test -w {TEAM_DIR} || chmod 1777 {TEAM_DIR}")]);
+        req.timeout = Duration::from_secs(15);
+        req.user = Some("0".into());
+        let result = self.exec(task, req).await?;
+        if result.exit_code == Some(0) {
+            Ok(())
+        } else {
+            Err(DockerError::Prepare(format!("{TEAM_DIR}을(를) 쓸 수 있게 열지 못했습니다 ({})", result.stderr.trim())))
+        }
     }
 
     /// 실행 사용자가 /workspace와 /home/agent에 쓸 수 있는지 확인한다.
@@ -247,6 +298,7 @@ impl DockerManager {
                     cmd: Some(req.cmd.clone()),
                     env: Some(env),
                     working_dir: Some(req.working_dir.clone().unwrap_or_else(|| WORKSPACE_DIR.to_string())),
+                    user: req.user.clone(),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
                     attach_stdin: Some(false),

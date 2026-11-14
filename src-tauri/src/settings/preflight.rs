@@ -4,10 +4,8 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use super::project::{ALWAYS_PROTECTED, ProjectSettings, parse_memory};
+use super::project::{ALWAYS_PROTECTED, ProjectSettings, is_model_name, parse_memory};
 use crate::credentials::Provider;
-use crate::docker::ImagePolicy;
-use crate::docker::spec::validate_image;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +31,8 @@ pub struct Context<'a> {
     pub saved_providers: &'a HashSet<Provider>,
     /// 토큰 폴더가 프로젝트 안에 있으면 Some(설명)
     pub credentials_inside_project: Option<String>,
+    /// 실행 환경 설계도(.orchestration/environment/Dockerfile)가 있는지
+    pub has_dockerfile: bool,
 }
 
 /// MVP에서 실제로 실행할 수 있는 공급자 (기획서 14장)
@@ -53,12 +53,12 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
     if p.project.name.trim().is_empty() {
         block("project.name", "프로젝트 이름이 비어 있습니다".into());
     }
-    // 이미지를 비워 두면 앱 기본 개발 이미지를 쓴다 (아래 warn). 적었다면 digest로 고정해야 한다.
-    let image = p.environment.image.trim();
-    if !image.is_empty()
-        && let Err(e) = validate_image(image, &ImagePolicy { require_digest: true })
-    {
-        block("environment.image", e.to_string().trim_start_matches("정책 위반: ").to_string());
+    // 작업 컨테이너 이미지는 이 설계도로만 만든다. 없으면 실행이 시작하자마자 멈추므로 미리 막는다.
+    if !ctx.has_dockerfile {
+        block(
+            "environment.dockerfile",
+            "실행 환경 설계도(.orchestration/environment/Dockerfile)가 없습니다. 프로젝트 언어에 맞는 Dockerfile을 만드세요".into(),
+        );
     }
     match parse_memory(&p.environment.memory) {
         Some(b) if b >= 64 * 1024 * 1024 => {}
@@ -73,38 +73,28 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
         }
     }
 
-    if p.roles.is_empty() {
-        block("roles", "역할이 하나도 없습니다".into());
+    // 팀은 고정 자리(리더·작업자·리뷰)로 돌고 모두 Claude를 쓴다
+    for (seat, model) in p.team.models() {
+        if !is_model_name(model.trim()) {
+            block("team", format!("{seat} 모델 이름이 올바르지 않습니다: {model:?} (예: opus, sonnet, claude-opus-5-5)"));
+        }
     }
-    let mut seen = HashSet::new();
-    for role in &p.roles {
-        let name = role.name.trim();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            block("roles", format!("역할 이름이 올바르지 않습니다: {name:?} (영문·숫자·-·_)"));
-        } else if !seen.insert(name.to_ascii_lowercase()) {
-            block("roles", format!("역할 이름이 겹칩니다: {name}"));
-        }
-        if !SUPPORTED.contains(&role.provider) {
-            block("roles", format!("{name}: {:?}는 아직 지원하지 않는 공급자입니다 (지금은 Claude만)", role.provider));
-        } else if !ctx.saved_providers.contains(&role.provider) {
-            block("app.credentials", format!("{name} 역할이 쓰는 {:?} 토큰이 저장되어 있지 않습니다", role.provider));
-        }
+    if !SUPPORTED.iter().all(|p| ctx.saved_providers.contains(p)) {
+        block("app.credentials", "Claude 토큰이 저장되어 있지 않습니다".into());
     }
 
     let mut warn = |field: &str, message: String| out.push(Issue { level: Level::Warn, field: field.into(), message });
-    for field in &p.meta.unconfirmed {
+    // environment.image는 화면에서 뺀 칸이라 확인할 방법이 없다 (예전 감지 결과에 남아 있을 수 있음)
+    for field in p.meta.unconfirmed.iter().filter(|f| *f != "environment.image") {
         warn(field, format!("자동으로 채운 값을 아직 확인하지 않았습니다: {}", label(field)));
-    }
-    if !p.roles.is_empty() && p.roles.iter().all(|r| r.can_write) {
-        warn("roles", "쓰기 금지 역할(리뷰어)이 없습니다. 작업한 에이전트가 스스로 완료를 판단하게 됩니다".into());
     }
     if !p.policy.protected.iter().any(|x| x == ALWAYS_PROTECTED) {
         warn("policy.protected", format!("{ALWAYS_PROTECTED}가 보호 경로에 없습니다. 저장하면 자동으로 추가됩니다"));
     }
-    if p.environment.image.trim().is_empty() {
+    if !p.environment.image.trim().is_empty() {
         warn(
             "environment.image",
-            "실행 환경 이미지를 비워 두었습니다. 언어가 정해지기 전에는 앱 기본 개발 이미지를 씁니다".into(),
+            "project.toml의 environment.image 값은 쓰지 않습니다. 작업 컨테이너는 .orchestration/environment/Dockerfile로 만듭니다".into(),
         );
     }
 
@@ -131,10 +121,11 @@ pub fn label(field: &str) -> &str {
     match field {
         "project.name" => "프로젝트 이름",
         "environment.image" => "실행 환경 이미지",
+        "environment.dockerfile" => "실행 환경 설계도",
         "environment.network" => "네트워크 허용 목록",
         "environment.memory" => "메모리",
         "environment.cpus" => "CPU",
-        "roles" => "역할",
+        "team" => "팀 자리별 모델",
         "policy.protected" => "보호 경로",
         other => other,
     }
@@ -143,25 +134,21 @@ pub fn label(field: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::project::Role;
-
-    const DIGEST: &str = "node:22@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn ready() -> ProjectSettings {
         let mut p = ProjectSettings::default();
         p.project.name = "shop".into();
-        p.environment.image = DIGEST.into();
         p.environment.network = vec!["registry.npmjs.org".into()];
-        p.roles = vec![
-            Role { name: "dev".into(), ..Role::default() },
-            Role { name: "reviewer".into(), can_write: false, ..Role::default() },
-        ];
         p
     }
 
     fn run(p: &ProjectSettings, docker: bool, claude_token: bool) -> Vec<Issue> {
+        run_with(p, docker, claude_token, true)
+    }
+
+    fn run_with(p: &ProjectSettings, docker: bool, claude_token: bool, has_dockerfile: bool) -> Vec<Issue> {
         let providers: HashSet<Provider> = if claude_token { [Provider::Claude].into() } else { HashSet::new() };
-        check(&Context { project: p, docker_reachable: docker, saved_providers: &providers, credentials_inside_project: None })
+        check(&Context { project: p, docker_reachable: docker, saved_providers: &providers, credentials_inside_project: None, has_dockerfile })
     }
 
     fn blocks(issues: &[Issue]) -> Vec<&str> {
@@ -183,10 +170,20 @@ mod tests {
     }
 
     #[test]
-    fn image_without_digest_blocks() {
+    fn missing_dockerfile_blocks() {
+        assert_eq!(blocks(&run_with(&ready(), true, true, false)), ["environment.dockerfile"]);
+    }
+
+    #[test]
+    fn image_field_is_ignored_with_a_warning() {
         let mut p = ready();
         p.environment.image = "node:22".into();
-        assert_eq!(blocks(&run(&p, true, true)), ["environment.image"]);
+        let issues = run(&p, true, true);
+        assert!(blocks(&issues).is_empty(), "{issues:?}");
+        assert!(issues.iter().any(|i| i.field == "environment.image" && i.level == Level::Warn));
+        p.meta.unconfirmed = vec!["environment.image".into()];
+        p.environment.image.clear();
+        assert!(run(&p, true, true).is_empty(), "예전 감지 결과의 이미지 확인 요청은 무시");
     }
 
     #[test]
@@ -194,43 +191,28 @@ mod tests {
         let mut p = ready();
         p.environment.memory = "lots".into();
         p.environment.network.push("https://evil.example/x".into());
-        p.roles.push(Role { name: "dev".into(), ..Role::default() });
-        p.roles.push(Role { name: "g".into(), provider: Provider::Gemini, ..Role::default() });
+        p.team.worker_model = "sonnet --dangerously".into();
         let b = run(&p, true, true);
         let fields = blocks(&b);
-        for f in ["environment.memory", "environment.network", "roles"] {
+        for f in ["environment.memory", "environment.network", "team"] {
             assert!(fields.contains(&f), "missing {f}: {b:?}");
         }
-        assert!(b.iter().any(|i| i.message.contains("겹칩니다")));
-        assert!(b.iter().any(|i| i.message.contains("아직 지원하지 않는")));
     }
 
     #[test]
-    fn unconfirmed_and_no_reviewer_warn_only() {
+    fn unconfirmed_warns_only() {
         let mut p = ready();
         p.meta.unconfirmed = vec!["environment.network".into()];
-        p.roles[1].can_write = true;
         let issues = run(&p, true, true);
         assert!(blocks(&issues).is_empty());
         assert!(issues.iter().any(|i| i.field == "environment.network" && i.level == Level::Warn));
-        assert!(issues.iter().any(|i| i.message.contains("리뷰어")));
-    }
-
-    #[test]
-    fn new_project_without_image_is_not_blocked() {
-        let mut p = ready();
-        p.environment.image.clear();
-        let issues = run(&p, true, true);
-        assert!(blocks(&issues).is_empty(), "{issues:?}");
-        assert!(issues.iter().any(|i| i.field == "environment.image" && i.level == Level::Warn));
     }
 
     #[test]
     fn blocks_come_first() {
         let mut p = ready();
         p.meta.unconfirmed = vec!["environment.network".into()];
-        p.environment.image = "node".into();
-        let issues = run(&p, true, true);
+        let issues = run_with(&p, true, true, false);
         assert_eq!(issues[0].level, Level::Block);
     }
 }

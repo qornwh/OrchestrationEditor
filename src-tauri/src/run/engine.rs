@@ -18,7 +18,9 @@ use crate::knowledge::Store;
 use crate::settings::project::{self, ProjectSettings, parse_memory};
 
 /// 사본에서 빼는 폴더 (빌드 산출물, 다른 저장소 정보, 이미지 설계도)
-pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".orchestration/environment"];
+/// 지식 문서와 팀 노트도 뺀다: 에이전트는 /home/agent/docs와 /team/notes.md로 받으므로,
+/// 작업 폴더에 또 있으면 같은 내용을 두 군데서 읽게 된다.
+pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".orchestration/environment", ".orchestration/docs", ".orchestration/memory"];
 const MAX_COPY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 400 * 1024;
 const GIT: &str = "git -c user.name=OrchestrationEditor -c user.email=agent@orchestration.local -c core.quotepath=off";
@@ -70,7 +72,8 @@ pub async fn ensure_env(ctx: &RunContext<'_>, settings: &ProjectSettings, log: &
     }
     let hash = envimg::context_hash(ctx.project_dir).map_err(|e| RunError::Invalid(e.to_string()))?;
     let tag = envimg::image_tag(&settings.project.name, &hash);
-    let snap = envimg::snapshot_file(&ctx.data_dir.join("snapshots"), &tag);
+    // 스냅샷 폴더는 앱 설정에서 바꿀 수 있다 (기본: 앱 데이터 폴더의 snapshots)
+    let snap = envimg::snapshot_file(&crate::settings::app::snapshot_dir_for(ctx.data_dir), &tag);
 
     if ctx.docker.image_exists(&tag).await? {
         if !snap.is_file() {
@@ -89,8 +92,7 @@ pub async fn ensure_env(ctx: &RunContext<'_>, settings: &ProjectSettings, log: &
         log("스냅샷이 지금 설계도와 맞지 않아 새로 빌드합니다".into());
     }
     log("실행 환경 이미지를 처음 만드는 중입니다. 몇 분 걸립니다".into());
-    let context = envimg::context_tar(ctx.project_dir).map_err(|e| RunError::Invalid(format!("빌드 컨텍스트를 만들지 못했습니다: {e}")))?;
-    ctx.docker.build_env_image(context, &tag, |l| log(l)).await?;
+    ctx.docker.build_env_locked(ctx.project_dir, &tag, |l| log(l)).await?;
     log("빌드가 끝났습니다. 다음부터 빨리 쓰도록 스냅샷을 저장하는 중".into());
     let bytes = ctx.docker.save_image(&tag, &snap).await?;
     log(format!("스냅샷 저장 ({:.1} GB)", bytes as f64 / 1e9));
@@ -247,8 +249,56 @@ pub async fn prepare(
     let store = Store::new(ctx.project_dir, ctx.data_dir);
     let home = agent_home_files(&store, role);
     log("info", format!("지식 문서 {}개 전달", home.len().saturating_sub(1)));
-    ctx.docker.upload_tar(tid, AGENT_HOME_DIR, files_tar(&home)?).await?;
+    upload_home(ctx.docker, tid, &home).await
+}
+
+/// 지식 문서를 /home/agent에 넣는다. 세션 볼륨이 남아 있던 컨테이너라면 지난번 문서가 있을 수 있으므로,
+/// 지식베이스에서 지운 문서가 남지 않게 먼저 비운다 (Claude 세션 기록은 건드리지 않는다).
+pub(crate) async fn upload_home(docker: &DockerManager, tid: &TaskId, home: &[(String, String)]) -> Result<(), RunError> {
+    sh(docker, tid, &format!("rm -rf {AGENT_HOME_DIR}/docs {AGENT_HOME_DIR}/.claude/skills {AGENT_HOME_DIR}/.claude/CLAUDE.md"), 30).await?;
+    docker.upload_tar(tid, AGENT_HOME_DIR, files_tar(home)?).await?;
     Ok(())
+}
+
+/// 외부 MCP 설정이 있으면 컨테이너의 메모리 전용 폴더에 풀어서 넣고, `--mcp-config`에 줄 경로를 돌려준다.
+/// `${이름}`은 토큰 저장소의 값으로 바꾼다. 비밀값이 볼륨이나 이미지에 남지 않게, 파일 복사가 아니라
+/// 실행(exec)의 환경변수로 넘겨 컨테이너 안에서 쓴다. 설정이 틀렸거나 넣지 못하면 MCP 없이 진행한다.
+async fn prepare_mcp(ctx: &RunContext<'_>, tid: &TaskId, label: &str, emit: &mut (dyn FnMut(RunEvent) + Send)) -> Option<String> {
+    let mut info = |kind: &'static str, text: String| emit(RunEvent { task: label.to_string(), kind, text });
+    let (raw, names) = match crate::settings::mcp::load(ctx.project_dir) {
+        Ok(Some(x)) => x,
+        Ok(None) => return None,
+        Err(e) => {
+            info("error", format!("MCP 설정을 읽지 못해 외부 도구 없이 진행합니다: {e}"));
+            return None;
+        }
+    };
+    if names.is_empty() {
+        return None;
+    }
+    let (expanded, missing) = crate::settings::mcp::expand(&raw, &ctx.credentials.extra_all());
+    if !missing.is_empty() {
+        info("error", format!("MCP 설정의 비밀값이 저장되어 있지 않습니다: {}. 앱 설정의 '외부 도구 비밀값'에 추가하세요", missing.join(", ")));
+    }
+    let path = format!("{}/mcp.json", crate::docker::spec::SECRETS_DIR);
+    let mut req = ExecRequest::new(vec!["sh".into(), "-c".into(), format!("umask 077 && printf '%s' \"$OE_MCP_CONFIG\" > {path}")]);
+    req.secret_env.push(("OE_MCP_CONFIG".into(), expanded));
+    req.redact = ctx.credentials.all_secrets();
+    req.timeout = Duration::from_secs(30);
+    match ctx.docker.exec(tid, req).await {
+        Ok(r) if r.exit_code == Some(0) => {
+            info("info", format!("외부 도구(MCP) 연결: {}", names.join(", ")));
+            Some(path)
+        }
+        Ok(r) => {
+            info("error", format!("MCP 설정을 넣지 못해 외부 도구 없이 진행합니다: {}", r.stderr.trim()));
+            None
+        }
+        Err(e) => {
+            info("error", format!("MCP 설정을 넣지 못해 외부 도구 없이 진행합니다: {e}"));
+            None
+        }
+    }
 }
 
 pub struct ClaudeResult {
@@ -259,6 +309,8 @@ pub struct ClaudeResult {
     pub session_id: Option<String>,
     /// 오류 출력(stderr)과 오류로 끝난 결과 문장. 한도 감지·세션 분실 감지에 쓴다 (끝부분만 보관)
     pub errors: String,
+    /// 이 턴의 토큰 사용량 (결과 줄이 오지 않았으면 0)
+    pub usage: super::Usage,
 }
 
 impl ClaudeResult {
@@ -287,6 +339,8 @@ pub struct ClaudeOptions<'a> {
     pub resume: Option<&'a str>,
     /// 파일을 고치지 못하게 한다 (리더, 리뷰 담당)
     pub read_only: bool,
+    /// 쓸 모델 (`--model`). None이면 계정 기본 모델
+    pub model: Option<&'a str>,
 }
 
 /// 컨테이너에서 `claude -p`를 실행한다. 기록은 `emit`으로 넘기고, 마지막 보고와 세션 ID를 돌려준다.
@@ -311,6 +365,7 @@ pub async fn run_claude_with(
     emit: &mut (dyn FnMut(RunEvent) + Send),
 ) -> Result<ClaudeResult, RunError> {
     let token = ctx.credentials.exec_env(Provider::Claude)?;
+    let mcp_config = prepare_mcp(ctx, tid, label, emit).await;
     let mut args: Vec<String> = vec![
         "claude".into(),
         "-p".into(),
@@ -323,6 +378,15 @@ pub async fn run_claude_with(
     if let Some(id) = opts.resume {
         args.push("--resume".into());
         args.push(id.into());
+    }
+    // 자리별 모델 (프로젝트 설정 [team]). 이어 가는 세션도 이 모델로 바꿔 이어 간다
+    if let Some(m) = opts.model.filter(|m| crate::settings::project::is_model_name(m)) {
+        args.push("--model".into());
+        args.push(m.into());
+    }
+    if let Some(path) = mcp_config {
+        args.push("--mcp-config".into());
+        args.push(path);
     }
     // CLI 자체 서브에이전트는 쓰지 않는다 (기획서 18.1). 읽기 전용이면 파일 수정 도구도 막는다.
     args.push("--disallowedTools".into());
@@ -340,6 +404,7 @@ pub async fn run_claude_with(
     let mut report = String::new();
     let mut session_id: Option<String> = None;
     let mut errors = String::new();
+    let mut usage = super::Usage::default();
     let mut keep_error = |text: &str| {
         errors.push_str(text.trim());
         errors.push('\n');
@@ -362,6 +427,9 @@ pub async fn run_claude_with(
             if let Some(id) = super::session_id_of(line) {
                 session_id = Some(id);
             }
+            if let Some(u) = super::usage_of(line) {
+                usage = u;
+            }
             for e in parse_stream_line(label, line) {
                 if e.kind == "result" {
                     report = e.text.clone();
@@ -375,7 +443,7 @@ pub async fn run_claude_with(
     if result.secret_leak_detected {
         emit(RunEvent { task: label.to_string(), kind: "error", text: "출력에 토큰이 나타나 가렸습니다".into() });
     }
-    Ok(ClaudeResult { exit_code: result.exit_code, timed_out: result.timed_out, report, session_id, errors })
+    Ok(ClaudeResult { exit_code: result.exit_code, timed_out: result.timed_out, report, session_id, errors, usage })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -554,6 +622,8 @@ mod tests {
         write(d.path(), "target/debug/x", "bin");
         write(d.path(), ".orchestration/environment/Dockerfile", "FROM x");
         write(d.path(), ".orchestration/docs/a.md", "doc");
+        write(d.path(), ".orchestration/memory/notes.md", "note");
+        write(d.path(), ".orchestration/project.toml", "t");
         let bytes = project_tar(d.path()).unwrap();
         let mut ar = tar::Archive::new(&bytes[..]);
         let mut names = Vec::new();
@@ -564,8 +634,8 @@ mod tests {
         }
         assert!(names.contains(&"src/main.rs".to_string()));
         assert!(names.contains(&"src".to_string()));
-        assert!(names.contains(&".orchestration/docs/a.md".to_string()));
-        assert!(!names.iter().any(|n| n.starts_with("target") || n.contains("environment")));
+        assert!(names.contains(&".orchestration/project.toml".to_string()));
+        assert!(!names.iter().any(|n| n.starts_with("target") || n.contains("environment") || n.contains("/docs") || n.contains("/memory")), "{names:?}");
     }
 
     #[test]

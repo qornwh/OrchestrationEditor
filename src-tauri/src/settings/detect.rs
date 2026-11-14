@@ -1,6 +1,7 @@
 //! 프로젝트 폴더를 훑어 설정 초안을 만든다 (기획서 20.4 "초안 + 확인").
 //!
-//! 정해진 규칙(어떤 파일이 있으면 어떤 언어)으로 실행 환경 이미지와 네트워크 허용 목록만 제안한다.
+//! 정해진 규칙(어떤 파일이 있으면 어떤 언어)으로 네트워크 허용 목록만 채우고,
+//! 실행 환경 설계도(.orchestration/environment/Dockerfile)의 FROM에 쓸 기반 이미지를 안내한다.
 //! 빌드·테스트 명령은 묻지 않는다 (기획서 20.5: 완료는 계획의 완료 조건과 리뷰 에이전트가 판단).
 //! 채운 항목은 모두 `meta.unconfirmed`에 넣어 사용자가 확인하게 한다.
 
@@ -9,8 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::project::{Environment, ProjectSettings, Role};
-use crate::credentials::Provider;
+use super::project::{Environment, ProjectSettings};
 
 /// 감지 결과의 근거를 화면에 보여주기 위한 설명
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,7 +23,7 @@ pub struct Detection {
     pub empty: bool,
 }
 
-/// (표시 이름, 제안 이미지, 네트워크 허용 목록)
+/// (표시 이름, Dockerfile FROM에 권하는 기반 이미지, 네트워크 허용 목록)
 type Suggestion = (&'static str, &'static str, &'static [&'static str]);
 
 fn suggest(names: &[String]) -> Option<Suggestion> {
@@ -64,31 +64,23 @@ pub fn detect(project_dir: &Path) -> Detection {
 
     let stack = match suggest(&names) {
         Some((label, image, network)) => {
-            s.environment = Environment {
-                image: image.into(),
-                network: network.iter().map(|h| h.to_string()).collect(),
-                ..Environment::default()
-            };
-            unconfirmed.push("environment.image".into());
+            // 컨테이너 이미지는 Dockerfile로만 정한다 (environment.image 칸은 쓰지 않음)
+            s.environment = Environment { network: network.iter().map(|h| h.to_string()).collect(), ..Environment::default() };
             unconfirmed.push("environment.network".into());
-            notes.push(format!("{label} 프로젝트로 보고 실행 환경을 {image}로 제안함. 실행 전에 digest(@sha256:…)로 고정해야 함"));
+            notes.push(format!(
+                "{label} 프로젝트로 보입니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)는 FROM {image}로 시작하면 됩니다"
+            ));
             Some(label.to_string())
         }
         None if empty => {
-            notes.push("빈 폴더입니다. 실행 환경은 비워 두면 앱 기본 개발 이미지를 씁니다".into());
+            notes.push("빈 폴더입니다. 언어를 정하면 실행 환경 설계도(.orchestration/environment/Dockerfile)를 만들어야 합니다".into());
             None
         }
         None => {
-            notes.push("언어를 알아볼 파일을 찾지 못했습니다. 실행 환경은 비워 두면 앱 기본 개발 이미지를 씁니다".into());
+            notes.push("언어를 알아볼 파일을 찾지 못했습니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)는 직접 만들어야 합니다".into());
             None
         }
     };
-
-    s.roles = vec![
-        Role { name: "developer".into(), provider: Provider::Claude, can_write: true },
-        Role { name: "reviewer".into(), provider: Provider::Claude, can_write: false },
-    ];
-    unconfirmed.push("roles".into());
 
     s.meta.unconfirmed = unconfirmed;
     s.normalize();
@@ -126,8 +118,9 @@ mod tests {
         ];
         for (file, image) in cases {
             let r = detect(dir_with(&[file]).path());
-            assert_eq!(r.settings.environment.image, image, "{file}");
-            assert!(r.settings.meta.unconfirmed.contains(&"environment.image".to_string()));
+            assert!(r.settings.environment.image.is_empty(), "{file}: 이미지 칸은 채우지 않는다");
+            assert!(r.notes[0].contains(&format!("FROM {image}")), "{file}: {:?}", r.notes);
+            assert!(!r.settings.environment.network.is_empty());
             assert!(!r.empty);
         }
     }
@@ -146,7 +139,7 @@ mod tests {
         assert!(r.empty);
         assert!(r.stack.is_none());
         assert!(r.settings.environment.image.is_empty());
-        assert_eq!(r.settings.roles.len(), 2);
+        assert_eq!(r.settings.team, Default::default());
         assert!(r.settings.policy.protected.iter().any(|p| p == ".orchestration/**"));
         assert!(r.notes[0].contains("빈 폴더"));
     }

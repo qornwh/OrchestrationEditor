@@ -9,23 +9,26 @@
   </head>
 
   <body>
-    <header class="topbar">
-      <div class="brand">OrchestrationEditor</div>
-      <div class="engine">
-        <span id="engine-pill" class="pill pill-unknown">Docker 확인 중</span>
-        <span id="engine-detail" class="muted small"></span>
-        <button id="engine-refresh" type="button">다시 확인</button>
-      </div>
-    </header>
-
     <div class="shell">
+      <!-- 왼쪽: 앱 이름 → 열린 프로젝트 → (아래) Docker 상태·앱 설정. 상단 바를 없애 세로 공간을 작업 화면에 준다 -->
       <aside class="sidebar" aria-label="프로젝트">
+        <div class="side-brand">
+          <img src="/src-tauri/icons/64x64.png" width="22" height="22" alt="" />
+          <span>OrchestrationEditor</span>
+        </div>
         <div class="side-head">
           <span>프로젝트</span>
           <button id="project-add" type="button" class="icon-btn" title="프로젝트 폴더 열기" aria-label="프로젝트 폴더 열기">+</button>
         </div>
         <div id="project-tabs" class="plist" role="tablist" aria-label="열린 프로젝트" aria-orientation="vertical"></div>
-        <button type="button" class="side-foot" data-nav="app">앱 설정</button>
+        <div class="side-engine" title="모든 작업은 Docker 컨테이너 안에서 실행됩니다">
+          <div class="side-engine-row">
+            <span id="engine-pill" class="pill pill-unknown">Docker 확인 중</span>
+            <button id="engine-refresh" type="button" class="icon-btn" title="Docker 다시 확인" aria-label="Docker 다시 확인">↻</button>
+          </div>
+          <span id="engine-detail" class="muted small"></span>
+        </div>
+        <button type="button" class="side-foot" data-nav="app"><span aria-hidden="true">⚙</span> 앱 설정</button>
       </aside>
 
       <main class="views">
@@ -60,23 +63,28 @@
           <!-- 1. 목표 -->
           <div id="team-goal-panel" class="panel roomy">
             <label for="team-goal" class="big-label">무엇을 할까요?</label>
-            <textarea id="team-goal" class="goal-input" rows="3" placeholder="예: PE와 ELF 실행 파일을 읽어서 함수 목록과 어셈블리를 보여주는 CLI까지 만들어줘"></textarea>
+            <textarea id="team-goal" class="goal-input" rows="3" placeholder="만들 것을 한 번에 적어 주세요. 예: 레이어·브러시·자동 저장이 되는 Windows 드로잉 프로그램을 만들어줘. 액정·판 타블렛 압력을 지원해야 해"></textarea>
             <div class="goal-foot">
               <span id="team-context" class="muted small"></span>
-              <button id="team-start" type="button" class="primary">팀에게 맡기기</button>
+              <div class="goal-go">
+                <span class="muted small kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
+                <button id="team-start" type="button" class="primary">팀에게 맡기기</button>
+              </div>
             </div>
             <p class="hint">리더가 목표를 보고 필요한 팀원을 투입해 일을 나눕니다. 팀원들은 서로 메시지를 주고받고, 리더는 결과를 보며 다음 일을 정합니다. 진행 중에도 언제든 말을 걸 수 있습니다.</p>
           </div>
 
-          <!-- 2. 팀 대화와 팀원 -->
+          <!-- 2. 결과 확인과 반영: 팀이 멈추면 맨 위에 보여서 긴 대화를 내려가지 않아도 바로 반영·이어서 하기를 누를 수 있다 -->
+          <div id="team-review" class="panel roomy review-panel" hidden></div>
+
+          <!-- 3. 팀 대화와 팀원 -->
           <div id="team-board" class="team-board" hidden>
             <div class="team-main">
             <div class="team-chat">
               <div class="chat-head">
-                <div>
-                  <div class="muted small">목표</div>
-                  <div id="team-goal-text" class="goal"></div>
-                </div>
+                <div class="muted small">목표</div>
+                <!-- 긴 목표는 세 줄까지만 보이고, 누르면 펼친다 (대화 칸을 덜 차지하게) -->
+                <div id="team-goal-text" class="goal clamped" title="눌러서 펼치기·접기"></div>
               </div>
               <div id="team-timeline" class="timeline" aria-live="polite"></div>
               <form id="team-say-form" class="say-bar">
@@ -96,9 +104,6 @@
               <div id="team-agent-log" class="agent-log" hidden></div>
             </aside>
           </div>
-
-          <!-- 3. 결과 확인과 반영 -->
-          <div id="team-review" class="panel roomy" hidden></div>
 
           <!-- 4. 지난 실행: 누가 무엇을 했는지 언제든 다시 볼 수 있다 (앱을 다시 켜도 남는다) -->
           <div id="team-history" class="panel roomy" hidden></div>
@@ -146,6 +151,8 @@
             <div id="kb-list" class="kb-list" aria-label="문서 목록"></div>
             <div id="kb-editor" class="kb-editor"></div>
           </div>
+          <!-- 프로젝트 메모리: 팀이 알아낸 사실(노트)과 공유 산출물. 실행이 끝나도 남아 다음 실행이 이어 쓴다 -->
+          <div id="kb-memory" class="panel kb-memory" aria-label="프로젝트 메모리"></div>
           <div id="kb-drop" class="dropzone" hidden>여기에 놓으면 문서로 가져옵니다 (md · txt · pdf · docx)</div>
         </section>
 
@@ -188,7 +195,7 @@
                   <tr><th>작업</th><th>상태</th><th>이미지</th><th>CPU · 메모리</th><th class="actions-col">동작</th></tr>
                 </thead>
                 <tbody id="task-rows">
-                  <tr><td colspan="5" class="empty">Docker에 연결되면 앱이 만든 작업 컨테이너가 여기에 표시됩니다.</td></tr>
+                  <tr><td colspan="5" class="empty">불러오는 중…</td></tr>
                 </tbody>
               </table>
             </div>
@@ -214,7 +221,7 @@
             <div class="panel">
               <div class="panel-head">
                 <h2>셸 명령 실행</h2>
-                <span id="exec-target" class="muted">위 표에서 컨테이너를 '선택'하세요</span>
+                <span id="exec-target" class="muted">위 표에서 컨테이너의 '명령'을 누르세요</span>
               </div>
               <form id="exec-form" class="exec-form">
                 <label class="grow">
@@ -260,6 +267,21 @@
               <span id="app-msg" class="msg" role="status"></span>
             </div>
           </div>
+          <!-- 저장 위치: 실행 환경 스냅샷(.tar, 프로젝트마다 1GB 넘음)을 둘 폴더 -->
+          <div class="panel">
+            <h2>스냅샷 저장 위치</h2>
+            <p class="hint">실행 환경 이미지를 다시 빌드하지 않도록 저장해 두는 파일(.tar)의 폴더입니다. 프로젝트마다 1GB가 넘을 수 있어 여유 있는 드라이브를 고르세요. 바꾸면 기존 스냅샷도 새 폴더로 옮깁니다.</p>
+            <div class="snap-row">
+              <input id="snap-dir" class="mono" type="text" spellcheck="false" autocomplete="off" aria-label="스냅샷 폴더" />
+              <button id="snap-pick" type="button">폴더 고르기</button>
+              <button id="snap-apply" type="button" class="primary">옮기고 저장</button>
+            </div>
+            <div class="savebar">
+              <span id="snap-info" class="muted small"></span>
+              <button id="snap-reset" type="button" class="link" hidden>기본 위치로 되돌리기</button>
+            </div>
+            <p id="snap-msg" class="msg" role="status"></p>
+          </div>
           <div class="panel">
             <div class="panel-head">
               <h2>공급자 토큰</h2>
@@ -267,6 +289,13 @@
             </div>
             <p class="hint">토큰은 이 PC의 앱 데이터 폴더에 평문 파일로 저장됩니다. 프로젝트 폴더·컨테이너 볼륨·이미지에는 들어가지 않고, 명령을 실행할 때만 컨테이너에 넣습니다. Claude 토큰은 터미널에서 <span class="mono">claude setup-token</span>을 실행해 받을 수 있습니다.</p>
             <div id="cred-rows" class="cred-rows"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>외부 도구 비밀값</h2>
+            </div>
+            <p class="hint">팀이 외부 도구(MCP)를 붙이면서 물어본 토큰이 여기에 저장됩니다. 직접 넣지 않아도 되고, 바꾸거나 지울 때만 씁니다. 공급자 토큰과 같은 폴더에 저장되고, 실행할 때만 컨테이너 메모리에 들어갑니다.</p>
+            <div id="secret-rows" class="cred-rows"></div>
           </div>
         </section>
       </main>

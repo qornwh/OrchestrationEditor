@@ -194,8 +194,8 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
 }
 
 const GUTTER = 44;
-const LANE_W = 124;
-const NODE_W = 108;
+const LANE_W = 136;
+const NODE_W = 120;
 const NODE_H = 38;
 const ROW_H = 62;
 const HEAD_H = 34;
@@ -268,8 +268,9 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
     g.append(
       svg("rect", { x: p.x, y: p.y, width: NODE_W, height: NODE_H, rx: 7, class: "flow-box" }),
       svg("rect", { x: p.x, y: p.y, width: 4, height: NODE_H, rx: 2, class: "flow-bar" }),
-      svg("text", { x: p.x + 11, y: p.y + 16, class: "flow-label" }, n.label),
-      svg("text", { x: p.x + 11, y: p.y + 30, class: "flow-sub" }, n.sub),
+      // 글자 수로 자른 이름도 한글은 칸보다 길 수 있다 → 아래 fitLabels에서 칸 너비에 맞춰 다시 줄인다
+      svg("text", { x: p.x + 11, y: p.y + 16, class: "flow-label", "data-max": NODE_W - (STATUS_MARK[n.status] ? 30 : 16) }, n.label),
+      svg("text", { x: p.x + 11, y: p.y + 30, class: "flow-sub", "data-max": NODE_W - 16 }, n.sub),
     );
     const mark = STATUS_MARK[n.status];
     if (mark) g.append(svg("text", { x: p.x + NODE_W - 8, y: p.y + 16, class: "flow-mark", "text-anchor": "end" }, mark));
@@ -306,10 +307,25 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
 
   const scroll = el("div", { className: "flow-scroll" }, root);
   box.replaceChildren(head, el("div", { className: "flow-wrap" }, scroll, tip));
+  fitLabels(root);
   if (prev) {
     scroll.scrollLeft = prev.left;
     scroll.scrollTop = prev.atBottom ? scroll.scrollHeight : prev.top;
   } else {
     scroll.scrollTop = scroll.scrollHeight;
+  }
+}
+
+/** 칸 안의 글자가 칸 밖으로 나가 옆 칸과 겹치지 않게, 실제 그려진 폭을 재서 "…"로 줄인다.
+ *  화면에 보이지 않을 때(폭 0)는 건드리지 않는다. */
+function fitLabels(root: SVGSVGElement) {
+  for (const t of root.querySelectorAll<SVGTextElement>("text[data-max]")) {
+    const max = Number(t.dataset.max);
+    const full = t.textContent ?? "";
+    if (!max || t.getComputedTextLength() <= max) continue;
+    let n = full.length;
+    while (n > 1 && t.getComputedTextLength() > max) t.textContent = full.slice(0, --n).trimEnd() + "…";
+    // 줄인 이름의 전체 글자는 마우스를 올리면 보이게 한다
+    if (!t.querySelector("title")) t.append(svg("title", {}, full));
   }
 }

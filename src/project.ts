@@ -1,7 +1,7 @@
 // 프로젝트 설정 화면: 폼 탭과 원문(TOML) 탭 (기획서 20.4).
 import { open } from "@tauri-apps/plugin-dialog";
 
-import { api, errorText, type ProjectSettings, type Provider, type ProjectView, type Role } from "./api";
+import { api, errorText, type McpView, type ProjectSettings, type ProjectView, SEATS } from "./api";
 import { $, busy, el, setMsg } from "./dom";
 import { current, show, state } from "./state";
 
@@ -13,7 +13,7 @@ let draft: ProjectSettings | null = null;
 interface FieldSpec {
   field: string;
   label: string;
-  kind: "text" | "lines" | "number" | "merge";
+  kind: "text" | "lines" | "number" | "check";
   placeholder?: string;
   hint?: string;
 }
@@ -31,15 +31,9 @@ const SECTIONS: SectionSpec[] = [
   },
   {
     title: "실행 환경",
-    desc: "작업 컨테이너를 만들 때 쓰는 값입니다. 이미지를 비워 두면 앱 기본 개발 이미지를 씁니다.",
+    // 컨테이너 이미지는 .orchestration/environment/Dockerfile로만 만든다 (예전 "이미지" 칸은 쓰이지 않아 뺐다)
+    desc: "작업 컨테이너는 프로젝트의 .orchestration/environment/Dockerfile로 만든 이미지로 돌아갑니다. 이미지 준비는 작업 컨테이너 탭에서 합니다. 여기서는 그 컨테이너의 네트워크와 자원을 정합니다.",
     fields: [
-      {
-        field: "environment.image",
-        label: "이미지",
-        kind: "text",
-        placeholder: "예: python:3.12@sha256:…",
-        hint: "비워 두면 앱 기본 개발 이미지를 씁니다. 적을 때는 digest(@sha256:…)로 고정해야 합니다",
-      },
       {
         field: "environment.network",
         label: "네트워크 허용 목록",
@@ -61,12 +55,16 @@ const SECTIONS: SectionSpec[] = [
         placeholder: "migrations/**",
         hint: "에이전트가 고치지 못하는 경로. 한 줄에 하나. .orchestration/**는 항상 포함됩니다",
       },
-      { field: "policy.merge", label: "결과 반영 방식", kind: "merge" },
+      {
+        field: "policy.auto_apply",
+        label: "리뷰 담당의 최종 확인을 통과하면 프로젝트에 자동으로 반영",
+        kind: "check",
+        hint: "켜 두면 결과 확인 화면에서 누르지 않아도 바뀐 파일이 프로젝트 폴더에 들어갑니다. 팀이 일하는 동안 직접 고친 파일은 덮어쓰지 않고 남겨 둡니다. 통과하지 못했거나 중간에 멈춘 실행은 자동으로 반영하지 않습니다.",
+      },
     ],
   },
 ];
 
-const PROVIDERS: Provider[] = ["claude", "codex", "gemini", "grok"];
 
 // ---- 값 읽고 쓰기 ----
 
@@ -114,15 +112,11 @@ function input(spec: FieldSpec, s: ProjectSettings): HTMLElement {
   } else if (spec.kind === "number") {
     control = el("input", { id, type: "number", min: "0.5", max: "64", step: "0.5", value: String(value) });
     control.addEventListener("input", () => setPath(draft!, spec.field, Number((control as HTMLInputElement).value)));
-  } else if (spec.kind === "merge") {
-    control = el(
-      "select",
-      { id },
-      el("option", { value: "branch", textContent: "새 브랜치로 남기기 (권장)" }),
-      el("option", { value: "patch", textContent: "패치 파일로만 남기기" }),
-    );
-    control.value = String(value);
-    control.addEventListener("change", () => setPath(draft!, spec.field, (control as HTMLSelectElement).value));
+  } else if (spec.kind === "check") {
+    const cb = el("input", { id, type: "checkbox", checked: value === true });
+    cb.dataset.field = spec.field;
+    cb.addEventListener("change", () => setPath(draft!, spec.field, cb.checked));
+    return el("div", { className: "field" }, el("label", { className: "check", htmlFor: id }, cb, spec.label), spec.hint ? el("div", { className: "hint" }, spec.hint) : null);
   } else {
     control = el("input", { id, type: "text", value: String(value ?? ""), placeholder: spec.placeholder ?? "", autocomplete: "off" });
     control.addEventListener("input", () => setPath(draft!, spec.field, (control as HTMLInputElement).value));
@@ -141,59 +135,121 @@ function input(spec: FieldSpec, s: ProjectSettings): HTMLElement {
   );
 }
 
-function rolesSection(s: ProjectSettings): HTMLElement {
-  const body = el("div", { className: "roles" });
-  const draw = () => {
-    body.replaceChildren(
-      el(
-        "div",
-        { className: "role-row role-head" },
-        el("span", {}, "이름"),
-        el("span", {}, "공급자"),
-        el("span", {}, "파일 수정"),
-        el("span", {}),
-      ),
-      ...s.roles.map((r, i) => roleRow(r, i, draw)),
+/** 자주 쓰는 모델 별칭. 설정 파일에 전체 모델 ID를 직접 적었다면 그 값도 목록에 끼워 보여 준다 */
+const MODEL_CHOICES = [
+  { value: "opus", label: "Opus · 가장 강함" },
+  { value: "sonnet", label: "Sonnet · 빠르고 저렴" },
+  { value: "haiku", label: "Haiku · 가장 가벼움" },
+];
+
+/** 모델 드롭다운. 첫 항목(빈 값)의 뜻은 자리마다 다르다: 팀 공통은 "계정 기본", 자리는 "팀 모델 따름" */
+function modelSelect(id: string, value: string, emptyLabel: string, onChange: (v: string) => void): HTMLSelectElement {
+  const options = [{ value: "", label: emptyLabel }, ...MODEL_CHOICES];
+  if (value && !options.some((o) => o.value === value)) options.push({ value, label: value });
+  const select = el("select", { id }, ...options.map((o) => el("option", { value: o.value, textContent: o.label })));
+  select.value = value;
+  select.dataset.field = "team";
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+
+/** 팀 모델: 팀 전체에 쓸 모델 하나를 고르고, 필요하면 자리별로만 바꾼다 */
+function seatsSection(s: ProjectSettings): HTMLElement {
+  const seatRows = SEATS.map((seat) => {
+    const id = `f-team-${seat.id}`;
+    return el(
+      "div",
+      { className: "seat-row" },
+      el("label", { htmlFor: id }, el("strong", {}, seat.label), el("span", { className: "muted small" }, seat.desc)),
+      modelSelect(id, s.team[seat.key], "팀 모델 따름", (v) => { s.team[seat.key] = v; }),
     );
-  };
-  draw();
-  const add = el("button", { type: "button", textContent: "역할 추가" });
-  add.addEventListener("click", () => {
-    s.roles.push({ name: "", provider: "claude", can_write: true });
-    confirmField("roles");
-    draw();
-    body.querySelector<HTMLInputElement>(".role-row:last-child input")?.focus();
   });
+  // 자리별로 바꾼 값이 하나라도 있으면 처음부터 펼쳐 둔다
+  const overridden = SEATS.some((seat) => s.team[seat.key].trim() !== "");
+  const details = el(
+    "details",
+    { className: "seat-overrides", open: overridden },
+    el("summary", {}, "자리별로 다른 모델 쓰기"),
+    ...seatRows,
+  );
   return el(
     "fieldset",
     { className: "section" },
-    el("legend", {}, "역할 ", badge("roles")),
-    el("p", { className: "hint" }, "여기 역할은 리더가 필요할 때 투입하는 팀원용입니다. 리더는 항상 있는 고정 역할이라 여기에 넣지 않습니다. 파일 수정을 끈 역할은 리뷰 담당처럼 읽고 확인만 하며, 리더가 끝났다고 할 때 최종 확인을 맡습니다. 역할마다 받을 문서는 '지식' 탭에서 정합니다."),
-    body,
-    add,
+    el("legend", {}, "팀 모델"),
+    el(
+      "p",
+      { className: "section-desc" },
+      "팀은 리더 · 작업자 · 리뷰 세 자리로 고정입니다. 작업자는 리더가 '로더 담당'처럼 이름을 붙여 필요한 만큼 투입합니다.",
+    ),
+    el(
+      "div",
+      { className: "seat-row" },
+      el("label", { htmlFor: "f-team-model" }, el("strong", {}, "팀 전체"), el("span", { className: "muted small" }, "모든 자리가 이 모델을 씁니다")),
+      modelSelect("f-team-model", s.team.model, "계정 기본 모델", (v) => { s.team.model = v; }),
+    ),
+    details,
   );
 }
 
-function roleRow(r: Role, i: number, redraw: () => void): HTMLElement {
-  const touch = () => confirmField("roles");
-  const labelled = <T extends HTMLElement>(node: T, label: string) => {
-    node.setAttribute("aria-label", label);
-    return node;
+const MCP_EXAMPLE = `{
+  "mcpServers": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": { "Authorization": "Bearer \${GITHUB_TOKEN}" }
+    }
+  }
+}`;
+
+/** 외부 도구(MCP): 프로젝트의 .orchestration/mcp.json을 바로 고친다 (프로젝트 설정과 따로 저장) */
+function mcpSection(path: string): HTMLElement {
+  const text = el("textarea", { className: "mono", rows: 9, spellcheck: false, placeholder: MCP_EXAMPLE });
+  text.setAttribute("aria-label", "MCP 설정 (JSON)");
+  const status = el("p", { className: "muted small" });
+  const msg = el("span", { className: "msg", role: "status" });
+  const show = (v: McpView) => {
+    text.value = v.raw;
+    const parts = [v.servers.length ? `연결할 서버 ${v.servers.length}개: ${v.servers.join(", ")}` : "연결한 외부 도구가 없습니다"];
+    if (v.problem) parts.push(`설정을 읽지 못해 팀은 외부 도구 없이 돕니다 — ${v.problem}`);
+    if (v.missing_secrets.length) parts.push(`값이 저장되지 않은 비밀값: ${v.missing_secrets.join(", ")} (앱 설정 → 외부 도구 비밀값에서 추가)`);
+    status.textContent = `${parts.join(" · ")} · 파일: ${v.file}`;
+    status.className = v.problem || v.missing_secrets.length ? "msg warn" : "muted small";
   };
-  const name = labelled(el("input", { type: "text", value: r.name, placeholder: "backend" }), "역할 이름");
-  name.dataset.field = "roles";
-  name.addEventListener("input", () => { r.name = name.value; touch(); });
-  const provider = labelled(
-    el("select", {}, ...PROVIDERS.map((p) => el("option", { value: p, textContent: p === "claude" ? "Claude" : `${p} (지원 전)` }))),
-    "공급자",
+  const save = el("button", { type: "button", textContent: "외부 도구 설정 저장" });
+  save.addEventListener("click", () =>
+    busy(save, async () => {
+      try {
+        show(await api.mcpSave(path, text.value));
+        setMsg(msg, text.value.trim() ? "저장했습니다. 다음 턴부터 팀이 씁니다." : "설정을 지웠습니다.", "ok");
+      } catch (e) {
+        setMsg(msg, errorText(e), "error");
+      }
+    }),
   );
-  provider.value = r.provider;
-  provider.addEventListener("change", () => { r.provider = provider.value as Provider; touch(); });
-  const write = labelled(el("input", { type: "checkbox", checked: r.can_write }), "파일 수정 허용");
-  write.addEventListener("change", () => { r.can_write = write.checked; touch(); });
-  const del = el("button", { type: "button", className: "link danger", textContent: "삭제" });
-  del.addEventListener("click", () => { draft!.roles.splice(i, 1); touch(); redraw(); });
-  return el("div", { className: "role-row" }, name, provider, el("label", { className: "check" }, write, "허용"), del);
+  const sample = el("button", { type: "button", className: "link", textContent: "예시 넣기" });
+  sample.addEventListener("click", () => {
+    if (!text.value.trim()) text.value = MCP_EXAMPLE;
+  });
+  void api.mcpGet(path).then(show, (e) => setMsg(msg, errorText(e), "error"));
+  return el(
+    "fieldset",
+    { className: "section" },
+    el("legend", {}, "외부 도구 (MCP)"),
+    el(
+      "p",
+      { className: "section-desc" },
+      "여기는 채우지 않아도 됩니다. 팀의 리더가 일하다가 필요한 외부 도구를 스스로 정해 연결하고, 토큰이 필요할 때만 실행 화면에서 값을 묻습니다. 아래는 팀이 정한 내용을 확인하거나 고치고 싶을 때만 엽니다.",
+    ),
+    status,
+    el(
+      "details",
+      { className: "seat-overrides" },
+      el("summary", {}, "설정 보기 · 직접 고치기"),
+      el("p", { className: "hint" }, "Claude Code와 같은 형식입니다. 토큰은 ${이름}으로만 적고, 값은 앱 설정의 '외부 도구 비밀값'에 둡니다."),
+      text,
+      el("div", { className: "plan-actions" }, sample, msg, save),
+    ),
+  );
 }
 
 function renderForm() {
@@ -203,7 +259,7 @@ function renderForm() {
     return;
   }
   const s = draft;
-  form.replaceChildren(
+  const sections: (HTMLElement | null)[] = [
     ...SECTIONS.map((sec) =>
       el(
         "fieldset",
@@ -213,8 +269,11 @@ function renderForm() {
         ...sec.fields.map((f) => input(f, s)),
       ),
     ),
-    rolesSection(s),
-  );
+    seatsSection(s),
+    // 저장된 프로젝트에만: 설정 폴더(.orchestration)가 있어야 파일을 둘 수 있다
+    state.project?.saved ? mcpSection(state.project.path) : null,
+  ];
+  form.replaceChildren(...sections.filter((x): x is HTMLElement => x !== null));
 }
 
 // ---- 프로젝트 탭 (VS Code처럼) ----
@@ -409,6 +468,14 @@ export async function initProject() {
   );
   const saveBtn = $<HTMLButtonElement>("project-save");
   saveBtn.addEventListener("click", () => void save(saveBtn));
+  // 프로젝트 설정 화면에서 Ctrl+S로 저장 (다른 화면에서는 아무 일도 하지 않는다)
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && current === "project" && state.project && !saveBtn.disabled) {
+      e.preventDefault();
+      void save(saveBtn);
+    }
+  });
+  saveBtn.title = "저장 (Ctrl+S)";
   $("project-check").addEventListener("click", () => show("preflight"));
   renderHeader(null);
 }

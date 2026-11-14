@@ -16,13 +16,13 @@ use std::sync::atomic::Ordering;
 use super::protocol::{self, LEADER, LeaderTurn, MemberTurn, RosterLine, SYSTEM, USER};
 use super::{Member, MemberStatus, MsgKind, TeamHandle, TeamPhase, TeamState};
 use crate::credentials::CredentialStore;
-use crate::docker::spec::{AGENT_HOME_DIR, WORKSPACE_DIR};
+use crate::docker::spec::{MEMORY_VOLUME_PREFIX, TEAM_DIR, WORKSPACE_DIR};
 use crate::docker::{DockerManager, ResourceLimits, TaskContainerSpec, TaskId};
 use crate::knowledge::Store;
 use crate::run::engine::{self, ClaudeOptions, RunContext};
 use crate::run::plan::PlanTask;
 use crate::run::{RunError, RunEvent, agent_home_files, parse_name_status};
-use crate::settings::project::{ProjectSettings, parse_memory};
+use crate::settings::project::{LEADER_SEAT, ProjectSettings, REVIEWER_SEAT, WORKER_SEAT, parse_memory};
 
 /// 한 번에 투입할 수 있는 팀원 수 상한 (컨테이너·비용 보호)
 const MAX_MEMBERS: usize = 10;
@@ -30,6 +30,10 @@ const MAX_MEMBERS: usize = 10;
 const LEADER_MINUTES: u32 = 15;
 /// 보고를 리더에게 전할 때 자르는 길이
 const REPORT_CHARS: usize = 2000;
+/// 프롬프트에 붙이는 팀 노트의 최대 길이 (넘으면 앞부분만 붙이고 나머지는 직접 읽게 한다)
+const NOTES_CHARS: usize = 6000;
+/// 팀 노트 파일 이름 (/team 아래, 그리고 프로젝트의 .orchestration/memory 아래)
+pub const NOTES_FILE: &str = "notes.md";
 const GIT: &str = "git -c user.name=OrchestrationEditor -c user.email=agent@orchestration.local -c core.quotepath=off";
 
 /// 백그라운드 루프가 가질 수 있게 모두 소유한 실행 재료
@@ -74,29 +78,117 @@ pub fn staging_dir(data_dir: &Path, project_dir: &Path) -> PathBuf {
     data_dir.join("runs").join(project_key(project_dir)).join("team").join("workspace")
 }
 
+// ---- 프로젝트 메모리 ----
+// 팀원마다 같은 구조를 다시 훑고 같은 기준 빌드를 다시 만드는 낭비를 줄이려고, 프로젝트마다 공유 메모리를 둔다.
+// - Docker 볼륨 `oe-memory-<프로젝트 해시>`를 모든 팀 컨테이너의 /team에 붙인다 (호스트 폴더는 붙이지 않는다).
+//   /team/notes.md는 팀이 알아낸 사실, /team/cache/는 다시 만들기 비싼 산출물. 실행이 끝나도 볼륨은 남는다.
+// - notes.md의 원본은 프로젝트의 `.orchestration/memory/notes.md`다. 프로젝트 폴더와 함께 옮겨 다니므로
+//   다른 PC나 다른 경로에서 열어도 팀이 알아낸 사실이 이어진다. 사람이 앱에서 보고 고칠 수 있게
+//   실행을 시작할 때 볼륨에 넣고, 턴이 끝날 때마다 볼륨에서 꺼내 저장한다.
+//   (예전에는 앱 데이터의 projects/<경로 해시>/memory에 두었다. 처음 읽을 때 한 번 옮겨 온다.)
+
+/// 프로젝트 메모리 볼륨 이름
+pub fn memory_volume(project_dir: &Path) -> String {
+    format!("{MEMORY_VOLUME_PREFIX}{}", project_key(project_dir))
+}
+
+/// 프로젝트 메모리 폴더: <프로젝트>/.orchestration/memory
+pub fn memory_dir(project_dir: &Path) -> PathBuf {
+    project_dir.join(crate::settings::project::SETTINGS_DIR).join("memory")
+}
+
+/// 예전 위치: 앱 데이터/projects/<프로젝트 경로 해시>/memory
+fn legacy_memory_dir(data_dir: &Path, project_dir: &Path) -> PathBuf {
+    data_dir.join("projects").join(project_key(project_dir)).join("memory")
+}
+
+/// 저장된 팀 노트 (없으면 빈 문자열). 프로젝트에 아직 없고 예전 위치에 있으면 프로젝트로 옮겨 온다.
+pub fn read_notes(data_dir: &Path, project_dir: &Path) -> String {
+    let file = memory_dir(project_dir).join(NOTES_FILE);
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        return text;
+    }
+    let old = std::fs::read_to_string(legacy_memory_dir(data_dir, project_dir).join(NOTES_FILE)).unwrap_or_default();
+    if !old.trim().is_empty() {
+        let _ = write_notes(project_dir, &old);
+    }
+    old
+}
+
+/// 팀 노트를 프로젝트에 저장한다
+pub fn write_notes(project_dir: &Path, text: &str) -> std::io::Result<()> {
+    let dir = memory_dir(project_dir);
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{NOTES_FILE}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join(NOTES_FILE))
+}
+
+/// 프롬프트에 붙일 노트: 너무 길면 앞부분만 붙이고 나머지는 직접 읽으라고 적는다
+fn notes_for_prompt(d: &TeamDriver) -> String {
+    let notes = read_notes(&d.data_dir, &d.project_dir);
+    if notes.chars().count() <= NOTES_CHARS {
+        return notes;
+    }
+    let head: String = notes.chars().take(NOTES_CHARS).collect();
+    format!("{head}
+…(길어서 여기까지만 붙였습니다. 나머지는 `cat {TEAM_DIR}/{NOTES_FILE}`로 읽으세요)")
+}
+
+/// 실행을 시작할 때 한 번: 앱에 저장된 노트를 볼륨에 넣고 /team/cache를 만든다.
+/// 앱에서 사람이 고친 내용이 이긴다. 앱에 노트가 없으면 볼륨에 있던 것을 그대로 둔다.
+async fn seed_memory(d: &TeamDriver, tid: &TaskId) -> Result<(), RunError> {
+    let text = read_notes(&d.data_dir, &d.project_dir);
+    if memory_dir(&d.project_dir).join(NOTES_FILE).is_file() {
+        d.docker.upload_tar(tid, TEAM_DIR, engine::files_tar(&[(NOTES_FILE.to_string(), text)])?).await?;
+    }
+    engine::sh(&d.docker, tid, &format!("mkdir -p {TEAM_DIR}/cache && touch {TEAM_DIR}/{NOTES_FILE}"), 30).await?;
+    Ok(())
+}
+
+/// 턴이 끝날 때: 볼륨의 노트를 꺼내 프로젝트에 저장한다. 토큰이 섞여 있으면 가린다.
+/// 실패해도 팀 일은 계속한다 (다음 턴에 다시 꺼낸다).
+async fn pull_notes(d: &TeamDriver, tid: &TaskId) {
+    let Ok(Some(data)) = d.docker.download_file(tid, &format!("{TEAM_DIR}/{NOTES_FILE}")).await else {
+        return;
+    };
+    let mut text = String::from_utf8_lossy(&data).into_owned();
+    for secret in d.credentials.all_secrets() {
+        if !secret.is_empty() {
+            text = text.replace(&secret, "[가림]");
+        }
+    }
+    if text != read_notes(&d.data_dir, &d.project_dir) {
+        let _ = write_notes(&d.project_dir, &text);
+    }
+}
+
 // ---- 컨테이너 ----
 
-/// 팀원(또는 리더) 컨테이너를 처음 한 번 만들고, 역할에 맞는 지식 문서를 넣는다.
+/// 팀원(또는 리더) 컨테이너가 없으면 만들고, 역할에 맞는 지식 문서를 넣는다.
 /// Claude 세션 기록은 /home/agent 볼륨에 남으므로 다음 턴에 `--resume`으로 이어 갈 수 있다.
 /// 컨테이너가 멈춰 있으면(중지·앱 재시작·반영 후) **볼륨은 남기고** 컨테이너만 다시 만든다.
 /// 그래야 "이어서 하기"에서 같은 세션을 이어 갈 수 있다.
 async fn ensure_container(d: &TeamDriver, tid: &TaskId, settings: &ProjectSettings, image: &str, role: &str) -> Result<(), RunError> {
-    if let Some(c) = d.docker.find_task(tid).await? {
-        if c.state == "running" {
-            return Ok(());
-        }
-    }
-    d.docker.remove_task(tid, false).await?;
-    let mut spec = TaskContainerSpec::new(tid.clone(), image.to_string());
-    spec.limits = ResourceLimits {
-        memory_bytes: parse_memory(&settings.environment.memory).unwrap_or(4 * 1024 * 1024 * 1024),
-        nano_cpus: (settings.environment.cpus.max(0.5) * 1e9) as i64,
-        ..ResourceLimits::default()
+    // 프로젝트 메모리(/team)가 생기기 전에 만든 컨테이너는 다시 만든다 (볼륨은 남으므로 세션은 이어진다)
+    let ready = match d.docker.find_task(tid).await? {
+        Some(c) => c.state == "running" && engine::sh(&d.docker, tid, &format!("test -d {TEAM_DIR}"), 15).await?.exit_code == Some(0),
+        None => false,
     };
-    d.docker.create_task(&spec).await?;
+    if !ready {
+        d.docker.remove_task(tid, false).await?;
+        let mut spec = TaskContainerSpec::new(tid.clone(), image.to_string());
+        spec.shared_volume = Some(memory_volume(&d.project_dir));
+        spec.limits = ResourceLimits {
+            memory_bytes: parse_memory(&settings.environment.memory).unwrap_or(4 * 1024 * 1024 * 1024),
+            nano_cpus: (settings.environment.cpus.max(0.5) * 1e9) as i64,
+            ..ResourceLimits::default()
+        };
+        d.docker.create_task(&spec).await?;
+    }
+    // 지식 문서와 스킬은 턴마다 다시 넣는다: 팀이 실행 중에 만든 스킬과 새로 붙인 도구 안내가 다음 턴부터 보이게
     let store = Store::new(&d.project_dir, &d.data_dir);
-    d.docker.upload_tar(tid, AGENT_HOME_DIR, engine::files_tar(&agent_home_files(&store, role))?).await?;
-    Ok(())
+    engine::upload_home(&d.docker, tid, &agent_home_files(&store, role)).await
 }
 
 /// 턴 시작: 컨테이너 작업 폴더를 팀 작업본과 똑같이 맞추고, 비교 기준점(turnbase)을 찍는다.
@@ -133,6 +225,297 @@ fn hash_bytes(data: &[u8]) -> u64 {
     h.finish()
 }
 
+// ---- 프로젝트와 맞추기 ----
+// 팀은 프로젝트의 사본(팀 작업본)에서 일한다. 그 사이 사람이 PC에서 프로젝트를 고칠 수 있으므로,
+// "팀이 마지막으로 본 프로젝트"의 파일별 해시를 기준점(base.json)으로 적어 둔다.
+// - 라운드를 시작할 때: 기준점과 달라진 프로젝트 파일(사람이 고친 것)을 작업본으로 가져온다.
+//   팀도 같은 파일을 고쳤으면 가져오지 않고 알린다.
+// - 자동 반영할 때: 프로젝트 쪽이 기준점 그대로인 파일만 덮어쓴다 (사람이 고친 파일은 남겨 둔다).
+
+/// 파일 경로 → 내용 해시(sha256 앞 16자리)
+pub type Hashes = std::collections::BTreeMap<String, String>;
+
+/// 폴더의 파일별 내용 해시. 보호 경로(.orchestration/** 등)와 사본에서 빼는 폴더는 넣지 않는다.
+pub fn content_hashes(dir: &Path, protected: &[String]) -> Hashes {
+    use sha2::{Digest, Sha256};
+    let mut out = Hashes::new();
+    for rel in engine::list_files(dir).unwrap_or_default() {
+        if protected.iter().any(|g| crate::run::plan::glob_match(g, &rel)) {
+            continue;
+        }
+        if let Ok(data) = std::fs::read(dir.join(&rel)) {
+            let hex: String = Sha256::digest(&data).iter().take(8).map(|b| format!("{b:02x}")).collect();
+            out.insert(rel, hex);
+        }
+    }
+    out
+}
+
+/// 기준점 파일: 앱 데이터/runs/<프로젝트 해시>/team/base.json
+pub fn base_file(data_dir: &Path, project_dir: &Path) -> PathBuf {
+    staging_dir(data_dir, project_dir).with_file_name("base.json")
+}
+
+/// 기준점을 읽는다. 없으면(예전 실행) None — 가져오기와 자동 반영을 하지 않는다.
+pub fn load_base(data_dir: &Path, project_dir: &Path) -> Option<Hashes> {
+    serde_json::from_str(&std::fs::read_to_string(base_file(data_dir, project_dir)).ok()?).ok()
+}
+
+pub fn save_base(data_dir: &Path, project_dir: &Path, base: &Hashes) {
+    let path = base_file(data_dir, project_dir);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string(base) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// 프로젝트에 반영한 파일은 "팀이 본 프로젝트"가 작업본과 같아졌으므로 기준점을 그 내용으로 맞춘다.
+pub fn mark_applied(data_dir: &Path, project_dir: &Path, staging: &Path, paths: &[String], protected: &[String]) {
+    let Some(mut base) = load_base(data_dir, project_dir) else { return };
+    let stage = content_hashes(staging, protected);
+    for p in paths {
+        match stage.get(p) {
+            Some(h) => base.insert(p.clone(), h.clone()),
+            None => base.remove(p),
+        };
+    }
+    save_base(data_dir, project_dir, &base);
+}
+
+/// 사람이 PC에서 고친 파일을 작업본으로 가져온다. (가져온 파일, 팀도 고쳐서 가져오지 못한 파일)
+pub fn pull_project_changes(data_dir: &Path, project_dir: &Path, staging: &Path, protected: &[String]) -> (Vec<String>, Vec<String>) {
+    let Some(mut base) = load_base(data_dir, project_dir) else { return (vec![], vec![]) };
+    let proj = content_hashes(project_dir, protected);
+    let stage = content_hashes(staging, protected);
+    let (mut pulled, mut both) = (Vec::new(), Vec::new());
+    for (p, hp) in &proj {
+        if base.get(p) == Some(hp) {
+            continue;
+        }
+        if stage.get(p) == Some(hp) {
+            // 이미 같은 내용 (반영한 직후 등)
+            base.insert(p.clone(), hp.clone());
+        } else if stage.get(p) == base.get(p) {
+            let to = staging.join(p);
+            let copied = to.parent().map(std::fs::create_dir_all).transpose().is_ok() && std::fs::copy(project_dir.join(p), &to).is_ok();
+            if copied {
+                base.insert(p.clone(), hp.clone());
+                pulled.push(p.clone());
+            }
+        } else {
+            both.push(p.clone());
+        }
+    }
+    let gone: Vec<String> = base.keys().filter(|p| !proj.contains_key(*p)).cloned().collect();
+    for p in gone {
+        match stage.get(&p) {
+            // 사람이 지웠고 팀은 건드리지 않았다
+            Some(hs) if Some(hs) == base.get(&p) => {
+                let _ = std::fs::remove_file(staging.join(&p));
+                base.remove(&p);
+                pulled.push(format!("{p} (삭제)"));
+            }
+            None => {
+                base.remove(&p);
+            }
+            Some(_) => both.push(p),
+        }
+    }
+    save_base(data_dir, project_dir, &base);
+    (pulled, both)
+}
+
+/// 자동 반영: 바뀐 파일 가운데 프로젝트 쪽이 기준점 그대로인 것만 프로젝트에 쓴다.
+/// (반영한 파일, 사람이 고쳐서 남겨 둔 파일). 기준점이 없으면 None.
+pub fn auto_apply(data_dir: &Path, project_dir: &Path, staging: &Path, review: &[engine::ReviewFile], protected: &[String]) -> Result<Option<(Vec<String>, Vec<String>)>, RunError> {
+    let Some(base) = load_base(data_dir, project_dir) else { return Ok(None) };
+    let proj = content_hashes(project_dir, protected);
+    let (go, kept): (Vec<String>, Vec<String>) = review.iter().map(|f| f.path.clone()).partition(|p| proj.get(p) == base.get(p));
+    let done = engine::apply_review(staging, project_dir, review, &go)?;
+    mark_applied(data_dir, project_dir, staging, &done, protected);
+    Ok(Some((done, kept)))
+}
+
+/// 이 프로젝트의 팀 컨테이너(리더, 팀원)를 모두 지운다.
+/// `keep_sessions`가 true면 볼륨(/home/agent의 Claude 세션)은 남겨 "이어서 하기"에서 같은 대화를 이어 간다.
+pub async fn remove_team_containers(docker: &DockerManager, project_dir: &Path, keep_sessions: bool) {
+    let mut names = vec![leader_container(project_dir)];
+    names.extend((1..=MAX_MEMBERS).map(|i| member_container(project_dir, i)));
+    for n in names {
+        if let Ok(tid) = TaskId::parse(&n) {
+            let _ = docker.remove_task(&tid, !keep_sessions).await;
+        }
+    }
+}
+
+/// 셸에 넘길 글자를 작은따옴표로 감싼다
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// 같은 라운드에 다른 팀원이 먼저 고친 파일을 줄 단위로 합친다 (3-way: 턴 시작 때 내용 · 이 팀원 것 · 작업본의 지금 내용).
+/// 서로 다른 곳을 고쳤으면 합친 결과를 작업본에 쓰고 true. 같은 줄이 겹치거나 글자 파일이 아니면 false.
+/// git은 컨테이너 안의 것을 쓴다 (호스트와 사용자 프로젝트에는 git을 쓰지 않는다).
+async fn merge_into_staging(d: &TeamDriver, tid: &TaskId, path: &str, status: &str) -> Result<bool, RunError> {
+    if status == "D" {
+        return Ok(false);
+    }
+    let target = crate::run::host_path(&d.staging, path)?;
+    let Ok(bytes) = std::fs::read(&target) else { return Ok(false) };
+    let Ok(theirs) = String::from_utf8(bytes) else { return Ok(false) };
+    d.docker.upload_tar(tid, "/tmp", engine::files_tar(&[("oe-merge-theirs".to_string(), theirs)])?).await?;
+    let script = format!(
+        "cd {WORKSPACE_DIR} && (git show {base} > /tmp/oe-merge-base 2>/dev/null || : > /tmp/oe-merge-base) && git merge-file -p {mine} /tmp/oe-merge-base /tmp/oe-merge-theirs > /tmp/oe-merge-out",
+        base = sh_quote(&format!("turnbase:{path}")),
+        mine = sh_quote(path),
+    );
+    if engine::sh(&d.docker, tid, &script, 60).await?.exit_code != Some(0) {
+        return Ok(false);
+    }
+    let Some(merged) = d.docker.download_file(tid, "/tmp/oe-merge-out").await? else { return Ok(false) };
+    std::fs::write(&target, merged).map_err(|e| RunError::Invalid(format!("{path} 쓰기 실패: {e}")))?;
+    Ok(true)
+}
+
+// ---- 팀이 스스로 갖추는 스킬과 외부 도구 ----
+// 사람이 설정 화면에서 넣는 것이 아니라, 리더와 팀원이 응답의 JSON으로 정하면 앱이 설정 파일에 대신 적는다
+// (에이전트는 .orchestration을 직접 고칠 수 없다). 사람에게는 사람만 줄 수 있는 것만 묻는다: 토큰 값과 그 토큰을 넘겨도 되는지.
+
+/// 팀이 만든 문서의 출처 표시. 사람이 쓴 문서는 팀이 덮어쓰지 못하게 구분한다
+const TEAM_SOURCE: &str = "팀이 작성";
+/// 한 턴에 받을 수 있는 스킬·서버 수
+const MAX_SETUP_ITEMS: usize = 5;
+const MAX_SKILL_CHARS: usize = 20_000;
+
+/// 팀이 쓴 절차를 지식베이스의 '절차(skill)' 문서로 저장한다. 저장한 이름을 돌려준다.
+fn save_skills(d: &TeamDriver, drafts: &[protocol::SkillDraft]) -> Vec<String> {
+    use crate::knowledge::{DocMeta, Mode, Scope, dates};
+    let store = Store::new(&d.project_dir, &d.data_dir);
+    let secrets = d.credentials.all_secrets();
+    let mut saved = Vec::new();
+    for s in drafts.iter().take(MAX_SETUP_ITEMS) {
+        let id = s.name.trim().to_ascii_lowercase();
+        let ok_name = (3..=40).contains(&id.len()) && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !id.starts_with('-');
+        let mut body: String = s.body.trim().chars().take(MAX_SKILL_CHARS).collect();
+        if !ok_name || body.is_empty() {
+            continue;
+        }
+        for secret in secrets.iter().filter(|x| x.len() >= 8) {
+            body = body.replace(secret.as_str(), "[가림]");
+        }
+        // 사람이 쓴 같은 이름의 문서는 건드리지 않는다
+        if store.get(Scope::Team, &id).is_ok_and(|doc| doc.meta.source != TEAM_SOURCE) {
+            continue;
+        }
+        let description: String = s.description.trim().replace('\n', " ").chars().take(300).collect();
+        let meta = DocMeta { title: id.clone(), mode: Mode::Skill, roles: vec![], description, as_of: dates::format(dates::today()), source: TEAM_SOURCE.into() };
+        if store.save(Scope::Team, Some(&id), meta, &body).is_ok() {
+            saved.push(id);
+        }
+    }
+    saved
+}
+
+/// 리더가 정한 MCP 서버를 연결한다. 토큰이 필요 없는 서버는 바로 적고, 토큰을 넘기는 서버는 사람이 허용할 때까지 기다린다.
+/// 리더에게 돌려줄 결과 문장들을 돌려준다.
+async fn connect_tools(h: &TeamHandle, d: &TeamDriver, requests: &[protocol::McpRequest], no_wait: bool) -> Vec<String> {
+    use crate::settings::mcp;
+    let mut notes = Vec::new();
+    let mut gated: Vec<(String, &protocol::McpRequest, Vec<String>)> = Vec::new();
+    let connect = |name: &str, r: &protocol::McpRequest, notes: &mut Vec<String>| match mcp::upsert(&d.project_dir, name, &r.config) {
+        Ok(()) => {
+            let why = if r.why.trim().is_empty() { String::new() } else { format!(" — {}", truncate(r.why.trim(), 200)) };
+            notify(h, d, |s| {
+                s.push(SYSTEM, None, MsgKind::System, format!("리더가 외부 도구 {name}을(를) 연결했습니다 ({}){why}", mcp::describe(&r.config)));
+            });
+            notes.push(format!("외부 도구 {name}을(를) 연결했습니다. 다음 턴부터 mcp__{name}__… 도구로 쓸 수 있습니다"));
+        }
+        Err(e) => notes.push(format!("외부 도구 {name}을(를) 연결하지 못했습니다: {e}")),
+    };
+    for r in requests.iter().take(MAX_SETUP_ITEMS) {
+        let name = r.name.trim().to_string();
+        let one = serde_json::json!({ "mcpServers": { name.as_str(): r.config } });
+        if let Err(e) = mcp::validate(&one.to_string()) {
+            notes.push(format!("외부 도구 {name}의 설정이 올바르지 않아 연결하지 않았습니다: {e}"));
+            continue;
+        }
+        let refs = mcp::secret_refs(&r.config.to_string());
+        if refs.is_empty() {
+            connect(&name, r, &mut notes);
+        } else {
+            gated.push((name, r, refs));
+        }
+    }
+    if gated.is_empty() {
+        return notes;
+    }
+    if no_wait {
+        notes.push("토큰이 필요한 외부 도구는 마무리 턴이라 연결하지 않았습니다. 이어서 할 때 다시 요청하세요".into());
+        return notes;
+    }
+    // 토큰을 넘기는 서버: 어디로 무엇을 넘기는지 보여 주고 사람의 허용을 기다린다
+    let saved: Vec<String> = d.credentials.extra_all().into_iter().map(|(n, _)| n).collect();
+    let mut missing: Vec<String> = Vec::new();
+    for (_, _, refs) in &gated {
+        for n in refs {
+            if !saved.contains(n) && !missing.contains(n) {
+                missing.push(n.clone());
+            }
+        }
+    }
+    let pending = super::PendingSetup {
+        servers: gated
+            .iter()
+            .map(|(name, r, refs)| super::PendingServer { name: name.clone(), summary: mcp::describe(&r.config), why: truncate(r.why.trim(), 300), secrets: refs.clone() })
+            .collect(),
+        missing_secrets: missing,
+    };
+    let names: Vec<&str> = gated.iter().map(|(n, _, _)| n.as_str()).collect();
+    let question = format!("외부 도구 {}을(를) 연결하려면 토큰이 필요합니다. 아래에서 값을 넣고 연결을 허용해 주세요", names.join(", "));
+    if let Ok(mut a) = h.setup_answer.lock() {
+        *a = None;
+    }
+    notify(h, d, |s| {
+        s.push(LEADER, Some(USER), MsgKind::Question, question.clone());
+        s.question = Some(question.clone());
+        s.pending_setup = Some(pending.clone());
+        s.phase = TeamPhase::WaitingUser;
+    });
+    let mut allowed = false;
+    loop {
+        if h.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(a) = h.setup_answer.lock().ok().and_then(|mut a| a.take()) {
+            allowed = a;
+            break;
+        }
+        // 깨우는 신호를 놓쳐도 곧 다시 확인한다
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h.wake.notified()).await;
+    }
+    notify(h, d, |s| {
+        s.question = None;
+        s.pending_setup = None;
+        s.phase = TeamPhase::Running;
+        s.push(USER, Some(LEADER), MsgKind::User, if allowed { "외부 도구 연결을 허용했습니다" } else { "외부 도구 연결을 허용하지 않았습니다" });
+    });
+    if !allowed {
+        notes.push(format!("사람이 외부 도구 {} 연결을 허용하지 않았습니다. 이 도구 없이 진행하세요", names.join(", ")));
+        return notes;
+    }
+    let saved: Vec<String> = d.credentials.extra_all().into_iter().map(|(n, _)| n).collect();
+    for (name, r, refs) in &gated {
+        connect(name, r, &mut notes);
+        let still: Vec<&String> = refs.iter().filter(|n| !saved.contains(n)).collect();
+        if !still.is_empty() {
+            notes.push(format!("외부 도구 {name}에 넘길 값이 아직 없습니다: {}. 인증이 필요한 기능은 실패할 수 있습니다", still.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    notes
+}
+
 // ---- 팀원 한 턴 ----
 
 struct MemberJob {
@@ -163,6 +546,10 @@ struct MemberOutcome {
     partial: bool,
     /// 다른 팀원이 먼저 바꿨지만 이 팀원 것으로 덮어쓴 잠금 파일
     lock_overwritten: Vec<String>,
+    /// 다른 팀원도 고쳤지만 줄 단위로 합친 파일
+    auto_merged: Vec<String>,
+    /// 이 턴의 토큰 사용량
+    usage: crate::run::Usage,
 }
 
 /// 의존성 잠금 파일인지. 여러 팀원이 같은 라운드에 고쳐도 빌드 도구가 다시 만들 수 있어 충돌로 빼지 않는다.
@@ -185,12 +572,13 @@ async fn claude_turn(
     minutes: u32,
     label: &str,
     read_only: bool,
+    model: Option<&str>,
     emit: &mut (dyn FnMut(RunEvent) + Send),
 ) -> Result<engine::ClaudeResult, RunError> {
-    let r = engine::run_claude_with(&d.ctx(), tid, prompt(session.is_none()), minutes, label, ClaudeOptions { resume: session, read_only }, emit).await?;
+    let r = engine::run_claude_with(&d.ctx(), tid, prompt(session.is_none()), minutes, label, ClaudeOptions { resume: session, read_only, model }, emit).await?;
     if session.is_some() && r.exit_code != Some(0) && crate::run::resume_missing(&r.errors) {
         emit(RunEvent { task: label.to_string(), kind: "info", text: "이전 대화를 찾지 못해 새 세션으로 시작합니다".into() });
-        return engine::run_claude_with(&d.ctx(), tid, prompt(true), minutes, label, ClaudeOptions { resume: None, read_only }, emit).await;
+        return engine::run_claude_with(&d.ctx(), tid, prompt(true), minutes, label, ClaudeOptions { resume: None, read_only, model }, emit).await;
     }
     Ok(r)
 }
@@ -208,7 +596,15 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
         limit: None,
         partial: false,
         lock_overwritten: vec![],
+        auto_merged: vec![],
+        usage: Default::default(),
     };
+    notify(h, d, |s| {
+        if let Some(m) = s.member_mut(&job.name) {
+            m.status = MemberStatus::Working;
+            m.turn_started = Some(crate::run::session::now());
+        }
+    });
     let result: Result<(), RunError> = async {
         let tid = TaskId::parse(&job.container)?;
         ensure_container(d, &tid, settings, image, &job.role).await?;
@@ -218,6 +614,7 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
         };
         sync_workspace(d, &tid, tar).await?;
 
+        let notes = notes_for_prompt(d);
         let prompt = |first: bool| {
             protocol::member_prompt(&MemberTurn {
                 name: &job.name,
@@ -229,6 +626,7 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
                 inbox: &job.inbox,
                 first: first || job.first,
                 final_check: job.final_check,
+                notes: &notes,
             })
         };
         let log = d.log.clone();
@@ -241,7 +639,11 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
             h.push_log(&e);
             log(e);
         };
-        let r = claude_turn(d, &tid, prompt, job.session.as_deref(), d.member_minutes, &label, !job.can_write || job.final_check, &mut emit).await?;
+        let r = claude_turn(d, &tid, prompt, job.session.as_deref(), d.member_minutes, &label, !job.can_write || job.final_check, settings.team.model_for(&job.role), &mut emit).await;
+        // 턴이 실패해도 그때까지 적은 노트는 건진다
+        pull_notes(d, &tid).await;
+        let r = r?;
+        out.usage = r.usage;
         out.tools = tools;
         out.session = r.session_id.clone().or(job.session.clone());
         // 시간 초과면 컨테이너는 살려 두고 Claude 프로세스만 끈다 (거기까지 고친 파일을 꺼내 중간 저장하려고).
@@ -285,13 +687,17 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
                     out.lock_overwritten.push(f.path.clone());
                     mergeable.push(f);
                 } else if now.get(&f.path) != before.get(&f.path) {
-                    // 이 팀원이 일하는 동안 다른 팀원이 같은 파일을 먼저 합쳤다
-                    out.conflicts.push(format!("{} (같은 라운드에 다른 팀원도 고침)", f.path));
+                    // 이 팀원이 일하는 동안 다른 팀원이 같은 파일을 먼저 합쳤다. 서로 다른 곳을 고쳤으면 줄 단위로 합친다
+                    match merge_into_staging(d, &tid, &f.path, &f.status).await {
+                        Ok(true) => out.auto_merged.push(f.path.clone()),
+                        _ => out.conflicts.push(format!("{} (같은 라운드에 다른 팀원도 고쳤고, 같은 줄이 겹쳐 합치지 못함)", f.path)),
+                    }
                 } else {
                     mergeable.push(f);
                 }
             }
             out.merged = engine::copy_out(&d.ctx(), &tid, &mergeable, &d.staging).await?;
+            out.merged.extend(out.auto_merged.iter().cloned());
         }
         Ok(())
     }
@@ -338,6 +744,7 @@ fn resume_brief(s: &TeamState) -> String {
         for m in &s.members {
             let st = match m.status {
                 MemberStatus::Failed => "지난 턴 실패",
+                MemberStatus::Limited => "사용량 한도로 턴을 마치지 못함",
                 MemberStatus::Working => "일하다 멈춤",
                 MemberStatus::Idle => "쉬는 중",
             };
@@ -361,7 +768,9 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             }
             s.preparing = false;
             s.leader_working = false;
+            s.leader_started = None;
             for m in &mut s.members {
+                m.turn_started = None;
                 if m.status == MemberStatus::Working {
                     m.status = MemberStatus::Idle;
                 }
@@ -369,6 +778,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             s.ended = Some(crate::run::session::now());
             s.stopped = h.cancel.load(Ordering::SeqCst);
             s.question = None;
+            s.pending_setup = None;
             s.phase = TeamPhase::Review;
             match review {
                 Ok(r) => s.review = r,
@@ -402,12 +812,19 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         }
     };
 
-    let roles: Vec<(String, bool)> = settings.roles.iter().map(|r| (r.name.clone(), r.can_write)).collect();
-    let reviewer_role = roles.iter().find(|(_, w)| !*w).map(|(r, _)| r.clone());
     let leader_tid = match TaskId::parse(&leader_container(&d.project_dir)) {
         Ok(t) => t,
         Err(e) => return bail(&h, &d, e.to_string()),
     };
+    // 프로젝트 메모리: 앱에 저장된 노트를 공유 볼륨에 넣는다 (리더 컨테이너를 통해 한 번)
+    let seeded = async {
+        ensure_container(&d, &leader_tid, &settings, &image, "leader").await?;
+        seed_memory(&d, &leader_tid).await
+    }
+    .await;
+    if let Err(e) = seeded {
+        return bail(&h, &d, format!("프로젝트 메모리를 준비하지 못했습니다: {e}"));
+    }
 
     // 이어서 하기: 멈춘 라운드 다음부터, 앱 설정의 라운드 수만큼 더 돈다
     let before = h.snapshot();
@@ -422,6 +839,8 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
     });
     let mut changed_this_round: Vec<String> = vec![];
     let mut idle_rounds = 0;
+    // 사람과 팀이 함께 고쳐 가져오지 못한 파일 (라운드마다 되풀이해 알리지 않으려고 기억한다)
+    let mut told_diverged: std::collections::HashSet<String> = Default::default();
 
     // 마지막 라운드 다음에 리더 턴을 한 번 더 둔다 (마무리 판단). 이 턴이 없으면 마지막 라운드의
     // 팀원 결과를 리더가 보지 못하고, 끝내기·최종 확인 없이 라운드 한도로만 멈춘다.
@@ -437,22 +856,47 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         }
 
         // 1. 리더 턴 (읽기 전용, 세션을 이어 가며 앞의 대화를 기억한다)
+        // 사람이 PC에서 고친 파일을 작업본으로 가져온다 (팀도 고친 파일은 가져오지 않고 한 번만 알린다)
+        {
+            let _g = h.staging_lock.lock().await;
+            let (pulled, both) = pull_project_changes(&d.data_dir, &d.project_dir, &d.staging, &settings.policy.protected);
+            let both: Vec<String> = both.into_iter().filter(|p| told_diverged.insert(p.clone())).collect();
+            let mut notes = Vec::new();
+            if !pulled.is_empty() {
+                notes.push(format!("사람이 PC에서 고친 파일 {}개를 팀 작업본에 가져왔습니다: {}", pulled.len(), truncate(&pulled.join(", "), 600)));
+            }
+            if !both.is_empty() {
+                notes.push(format!("사람이 PC에서 고친 파일 가운데 팀도 고친 것은 가져오지 않았습니다 (자동 반영에서도 빠집니다): {}", truncate(&both.join(", "), 600)));
+            }
+            for n in notes {
+                leader_inbox.push(format!("{SYSTEM}: {n}"));
+                notify(&h, &d, |s| {
+                    s.push(SYSTEM, None, MsgKind::System, n.clone());
+                });
+            }
+        }
         notify(&h, &d, |s| {
             s.round = round;
             s.leader_working = true;
+            s.leader_started = Some(crate::run::session::now());
         });
         let snapshot = h.snapshot();
         let roster: Vec<RosterLine> = snapshot
             .members
             .iter()
-            .map(|m| RosterLine { name: &m.name, role: &m.role, status: if m.status == MemberStatus::Failed { "지난 턴 실패" } else { "쉬는 중" } })
+            .map(|m| RosterLine { name: &m.name, role: &m.role, status: match m.status {
+                    MemberStatus::Failed => "지난 턴 실패",
+                    MemberStatus::Limited => "지난 턴이 사용량 한도로 끊김",
+                    _ => "쉬는 중",
+                },
+            })
             .collect();
         let inbox_now = std::mem::take(&mut leader_inbox);
         let changed_now = std::mem::take(&mut changed_this_round);
+        let notes = notes_for_prompt(&d);
         let prompt = |first: bool| {
             protocol::leader_prompt(&LeaderTurn {
                 goal: &d.goal,
-                roles: &roles,
                 roster: &roster,
                 inbox: &inbox_now,
                 changed: &changed_now,
@@ -461,6 +905,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 max_parallel: d.max_parallel,
                 wrap_up,
                 first,
+                notes: &notes,
             })
         };
         let leader_result = async {
@@ -476,10 +921,18 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 hh.push_log(&e);
                 log(e);
             };
-            claude_turn(&d, &leader_tid, prompt, leader_session.as_deref(), LEADER_MINUTES, LEADER, true, &mut emit).await
+            let r = claude_turn(&d, &leader_tid, prompt, leader_session.as_deref(), LEADER_MINUTES, LEADER, true, settings.team.model_for(LEADER_SEAT), &mut emit).await;
+            // 리더가 라운드 사이에 정리한 노트를 저장한다
+            pull_notes(&d, &leader_tid).await;
+            r
         }
         .await;
-        notify(&h, &d, |s| s.leader_working = false);
+        let leader_used = leader_result.as_ref().map(|r| r.usage).unwrap_or_default();
+        notify(&h, &d, |s| {
+            s.leader_working = false;
+            s.leader_started = None;
+            s.leader_usage.add(&leader_used);
+        });
         let leader_out = match leader_result {
             Ok(r) if !r.timed_out => r,
             Ok(_) => return finish_with(&h, &d, Some(format!("리더가 {LEADER_MINUTES}분 안에 답하지 않아 멈췄습니다")), None),
@@ -501,7 +954,10 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         let (said, decision) = protocol::parse_leader(&leader_out.report);
         notify(&h, &d, |s| {
             if !said.is_empty() {
-                s.push(LEADER, None, MsgKind::Say, said.clone());
+                let id = s.push(LEADER, None, MsgKind::Say, said.clone());
+                if let Some(msg) = s.messages.iter_mut().find(|m| m.id == id) {
+                    msg.usage = (!leader_used.is_empty()).then_some(leader_used);
+                }
             }
         });
         let Some(decision) = decision else {
@@ -512,6 +968,23 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             }
             continue;
         };
+
+        // 1.5 리더가 정한 절차(스킬)와 외부 도구를 앱이 대신 갖춘다. 다음 턴부터 팀 모두가 쓴다
+        let made = save_skills(&d, &decision.setup.skills);
+        if !made.is_empty() {
+            notify(&h, &d, |s| {
+                s.push(SYSTEM, None, MsgKind::System, format!("리더가 절차(스킬)를 만들었습니다: {}", made.join(", ")));
+            });
+            leader_inbox.push(format!("{SYSTEM}: 스킬을 저장했습니다: {}. 다음 턴부터 팀 모두가 씁니다", made.join(", ")));
+        }
+        if !decision.setup.mcp.is_empty() {
+            for note in connect_tools(&h, &d, &decision.setup.mcp, wrap_up).await {
+                leader_inbox.push(format!("{SYSTEM}: {note}"));
+            }
+            if h.cancel.load(Ordering::SeqCst) {
+                break;
+            }
+        }
 
         // 2. 사람에게 물을 것이 있으면 답을 기다린다 (마무리 턴에서는 기다리지 않고 질문만 남긴다)
         let ask = decision.ask_user.filter(|q| !q.trim().is_empty());
@@ -545,17 +1018,15 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
 
         // 3. 끝났다고 하면 리뷰 담당이 직접 확인한다
         if decision.finish {
-            let Some(rrole) = reviewer_role.clone() else {
-                return finish_with(&h, &d, Some("읽기 전용(리뷰) 역할이 없어 리더 판단으로 끝냅니다".into()), None);
-            };
+            // 리뷰 자리는 항상 있다. 이미 투입된 읽기 전용 팀원이 있으면 그 팀원이 이어서 확인한다
             let name = h
                 .snapshot()
                 .members
                 .iter()
-                .find(|m| m.role == rrole)
+                .find(|m| !m.can_write)
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| "리뷰 담당".to_string());
-            let job = match make_job(&h, &d, &name, &rrole, &roles, "목표를 이뤘는지 최종 확인", true) {
+            let job = match make_job(&h, &d, &name, REVIEWER_SEAT, "목표를 이뤘는지 최종 확인", true) {
                 Ok(j) => j,
                 Err(e) => return finish_with(&h, &d, Some(e), None),
             };
@@ -573,7 +1044,11 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 s.push(&name, Some(LEADER), MsgKind::Verdict, if passed { "최종 확인 통과" } else { "최종 확인 통과하지 못함" });
             });
             if passed {
-                return finish_with(&h, &d, None, None);
+                finish_with(&h, &d, None, None);
+                if settings.policy.auto_apply {
+                    apply_after_pass(&h, &d, &settings.policy.protected).await;
+                }
+                return;
             }
             if wrap_up {
                 return finish_with(&h, &d, Some("최종 확인을 통과하지 못해 멈췄습니다. 리뷰 보고를 보고 '이어서 하기'로 고치게 하세요".into()), None);
@@ -598,7 +1073,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         // 4. 팀원에게 맡긴다 (한 라운드 최대 max_parallel명씩 동시에)
         let mut jobs = Vec::new();
         for a in &decision.assign {
-            match make_job(&h, &d, a.member.trim(), a.role.trim(), &roles, &a.task, false) {
+            match make_job(&h, &d, a.member.trim(), a.role.trim(), &a.task, false) {
                 Ok(job) => {
                     notify(&h, &d, |s| {
                         s.push(LEADER, Some(&job.name), MsgKind::Assign, a.task.clone());
@@ -671,6 +1146,45 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
     finish_with(&h, &d, note, None);
 }
 
+/// 최종 확인을 통과한 뒤의 자동 반영 (프로젝트 설정 policy.auto_apply).
+/// 사람이 실행 중에 고친 파일은 덮어쓰지 않고 결과 확인 목록에 남긴다.
+async fn apply_after_pass(h: &TeamHandle, d: &TeamDriver, protected: &[String]) {
+    let review = h.snapshot().review;
+    if review.is_empty() {
+        return;
+    }
+    let result = {
+        let _g = h.staging_lock.lock().await;
+        auto_apply(&d.data_dir, &d.project_dir, &d.staging, &review, protected)
+    };
+    match result {
+        Ok(Some((done, kept))) => {
+            let rest = engine::compare(&d.staging, &d.project_dir, protected).unwrap_or_default();
+            if kept.is_empty() {
+                remove_team_containers(&d.docker, &d.project_dir, true).await;
+            }
+            notify(h, d, |s| {
+                let mut text = format!("최종 확인을 통과해 {}개 파일을 프로젝트에 자동으로 반영했습니다", done.len());
+                if !kept.is_empty() {
+                    text.push_str(&format!(". 실행 중에 사람이 고친 파일 {}개는 덮어쓰지 않았습니다. 아래에서 확인하고 직접 반영하세요: {}", kept.len(), truncate(&kept.join(", "), 600)));
+                }
+                s.push(SYSTEM, None, MsgKind::System, text);
+                s.applied = done.clone();
+                s.review = rest;
+                if kept.is_empty() {
+                    s.phase = TeamPhase::Applied;
+                }
+            });
+        }
+        Ok(None) => notify(h, d, |s| {
+            s.push(SYSTEM, None, MsgKind::System, "이 실행은 시작할 때의 기준점이 없어 자동으로 반영하지 않았습니다. 아래에서 확인하고 반영하세요");
+        }),
+        Err(e) => notify(h, d, |s| {
+            s.push(SYSTEM, None, MsgKind::System, format!("자동 반영에 실패했습니다: {e}. 아래에서 확인하고 직접 반영하세요"));
+        }),
+    }
+}
+
 fn fail(h: &TeamHandle, d: &TeamDriver, message: String) {
     notify(h, d, |s| {
         s.preparing = false;
@@ -680,17 +1194,16 @@ fn fail(h: &TeamHandle, d: &TeamDriver, message: String) {
 }
 
 /// 리더가 부른 팀원을 찾거나 새로 투입하고, 이번 턴의 일거리를 만든다.
-fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, role: &str, roles: &[(String, bool)], task: &str, final_check: bool) -> Result<MemberJob, String> {
+/// `seat`: 새 팀원일 때 앉힐 자리 ("worker" 또는 "reviewer"). 이미 있는 팀원은 원래 자리를 그대로 쓴다.
+fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, seat: &str, task: &str, final_check: bool) -> Result<MemberJob, String> {
     if name.is_empty() || name == LEADER || name == USER || name == SYSTEM {
         return Err(format!("팀원 이름 '{name}'은(는) 쓸 수 없습니다"));
     }
     let mut result = Err(String::new());
     h.update(|s| {
         if s.member_mut(name).is_none() {
-            let Some((r, w)) = roles.iter().find(|(r, _)| r == role) else {
-                result = Err(format!("'{name}'의 역할 '{role}'이(가) 프로젝트 설정에 없어 투입하지 못했습니다"));
-                return;
-            };
+            // 자리는 둘뿐: 리뷰가 아니면 모두 작업자 (예전 역할 이름도 작업자로 본다)
+            let (r, w) = if seat == REVIEWER_SEAT { (REVIEWER_SEAT, false) } else { (WORKER_SEAT, true) };
             if s.members.len() >= MAX_MEMBERS {
                 result = Err(format!("팀원은 최대 {MAX_MEMBERS}명까지입니다. 기존 팀원에게 맡기세요"));
                 return;
@@ -698,8 +1211,8 @@ fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, role: &str, roles: &[(St
             let index = s.members.len() + 1;
             s.members.push(Member {
                 name: name.to_string(),
-                role: r.clone(),
-                can_write: *w,
+                role: r.to_string(),
+                can_write: w,
                 color: index as u8,
                 status: MemberStatus::Idle,
                 task: String::new(),
@@ -707,8 +1220,10 @@ fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, role: &str, roles: &[(St
                 session: None,
                 inbox: vec![],
                 container: member_container(&d.project_dir, index),
+                usage: Default::default(),
+                turn_started: None,
             });
-            s.push(SYSTEM, None, MsgKind::System, format!("{name}({r})이(가) 팀에 들어왔습니다"));
+            s.push(SYSTEM, None, MsgKind::System, format!("{name}({})이(가) 팀에 들어왔습니다", protocol::seat_label(r)));
         }
         let team: Vec<String> = s.members.iter().map(|m| m.name.clone()).filter(|n| n != name).collect();
         let m = s.member_mut(name).expect("just ensured");
@@ -750,6 +1265,16 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
     if let Some(n) = &lock_note {
         leader_inbox.push(format!("{SYSTEM}: {n}. 다음 빌드 때 빌드 도구가 다시 맞추는지 확인하게 하세요."));
     }
+    let made = save_skills(d, &out.actions.skills);
+    let skill_note = (!made.is_empty()).then(|| format!("{}이(가) 절차(스킬)를 만들었습니다: {}", out.name, made.join(", ")));
+    if let Some(n) = &skill_note {
+        leader_inbox.push(format!("{SYSTEM}: {n}. 다음 턴부터 팀 모두가 씁니다"));
+    }
+    let merge_note = (!out.auto_merged.is_empty())
+        .then(|| format!("{}와(과) 다른 팀원이 같은 파일의 서로 다른 곳을 고쳐 줄 단위로 합쳤습니다: {}", out.name, out.auto_merged.join(", ")));
+    if let Some(n) = &merge_note {
+        leader_inbox.push(format!("{SYSTEM}: {n}. 합친 결과가 빌드·테스트를 통과하는지 다음에 확인하게 하세요."));
+    }
     // 작업 흐름 그림(DAG)에서 이 턴을 어떻게 끝냈는지 색으로 보여 준다
     let outcome = if out.limit.is_some() {
         "limit"
@@ -767,6 +1292,7 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
             msg.files = out.merged.clone();
             msg.actions = out.tools.clone();
             msg.outcome = Some(outcome.to_string());
+            msg.usage = (!out.usage.is_empty()).then_some(out.usage);
         }
         if let Some(e) = &out.error {
             s.push(SYSTEM, None, MsgKind::System, format!("{}: {e}", out.name));
@@ -780,6 +1306,12 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
         if let Some(n) = &lock_note {
             s.push(SYSTEM, None, MsgKind::System, n.clone());
         }
+        if let Some(n) = &merge_note {
+            s.push(SYSTEM, None, MsgKind::System, n.clone());
+        }
+        if let Some(n) = &skill_note {
+            s.push(SYSTEM, None, MsgKind::System, n.clone());
+        }
         for m in &out.actions.messages {
             let to = m.to.trim();
             if to.is_empty() || m.text.trim().is_empty() {
@@ -789,8 +1321,14 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
             deliveries.push((to.to_string(), m.text.clone()));
         }
         if let Some(me) = s.member_mut(&out.name) {
-            me.status = if out.error.is_some() { MemberStatus::Failed } else { MemberStatus::Idle };
+            me.status = match (&out.limit, &out.error) {
+                (Some(_), _) => MemberStatus::Limited,
+                (None, Some(_)) => MemberStatus::Failed,
+                _ => MemberStatus::Idle,
+            };
             me.session = out.session.clone();
+            me.usage.add(&out.usage);
+            me.turn_started = None;
         }
         // 팀원끼리의 메시지는 받는 사람의 다음 턴에 전하고, 리더도 함께 본다
         for (to, text) in &deliveries {
@@ -830,6 +1368,106 @@ mod tests {
         let after = snapshot_hashes(d.path());
         assert_ne!(before.get("a.rs"), after.get("a.rs"));
         assert_eq!(before.get("missing.rs"), after.get("missing.rs"));
+    }
+
+    #[test]
+    fn notes_live_in_project_and_migrate_from_app_data() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, proj) = (d.path().join("data"), d.path().join("proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        assert_eq!(read_notes(&data, &proj), "");
+        let old = legacy_memory_dir(&data, &proj);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(NOTES_FILE), "- 예전 노트").unwrap();
+        assert_eq!(read_notes(&data, &proj), "- 예전 노트");
+        assert_eq!(std::fs::read_to_string(proj.join(".orchestration/memory/notes.md")).unwrap(), "- 예전 노트", "프로젝트로 옮겨 와야 함");
+        write_notes(&proj, "- 새 노트").unwrap();
+        assert_eq!(read_notes(&data, &proj), "- 새 노트", "프로젝트 쪽이 우선");
+    }
+
+    #[test]
+    fn project_edits_are_pulled_and_auto_apply_spares_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, proj) = (d.path().join("data"), d.path().join("proj"));
+        let w = |base: &Path, rel: &str, body: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let protected = vec![".orchestration/**".to_string()];
+        for (f, body) in [("a.rs", "a1"), ("b.rs", "b1"), ("c.rs", "c1"), ("gone.rs", "x"), (".orchestration/project.toml", "t")] {
+            w(&proj, f, body);
+        }
+        let staging = staging_dir(&data, &proj);
+        engine::copy_tree(&proj, &staging).unwrap();
+        // 기준점이 없으면 아무것도 하지 않는다
+        assert_eq!(pull_project_changes(&data, &proj, &staging, &protected), (vec![], vec![]));
+        assert!(auto_apply(&data, &proj, &staging, &[], &protected).unwrap().is_none());
+        save_base(&data, &proj, &content_hashes(&proj, &protected));
+
+        // 팀: a, c를 고치고 new를 만든다. 사람: b, c를 고치고 gone을 지우고 mine을 만든다
+        w(&staging, "a.rs", "a-team");
+        w(&staging, "c.rs", "c-team");
+        w(&staging, "new.rs", "n");
+        w(&proj, "b.rs", "b-me");
+        w(&proj, "c.rs", "c-me");
+        w(&proj, "mine.rs", "m");
+        w(&proj, ".orchestration/project.toml", "t2");
+        std::fs::remove_file(proj.join("gone.rs")).unwrap();
+
+        let (pulled, both) = pull_project_changes(&data, &proj, &staging, &protected);
+        assert_eq!(pulled, ["b.rs", "mine.rs", "gone.rs (삭제)"]);
+        assert_eq!(both, ["c.rs"]);
+        assert_eq!(std::fs::read_to_string(staging.join("b.rs")).unwrap(), "b-me");
+        assert!(!staging.join("gone.rs").exists());
+        assert_eq!(std::fs::read_to_string(staging.join("c.rs")).unwrap(), "c-team", "둘 다 고친 파일은 그대로");
+        assert_eq!(pull_project_changes(&data, &proj, &staging, &protected).0.len(), 0, "두 번째에는 가져올 것이 없음");
+
+        let review = engine::compare(&staging, &proj, &protected).unwrap();
+        let (done, kept) = auto_apply(&data, &proj, &staging, &review, &protected).unwrap().unwrap();
+        assert_eq!((done, kept), (vec!["a.rs".to_string(), "new.rs".to_string()], vec!["c.rs".to_string()]));
+        assert_eq!(std::fs::read_to_string(proj.join("a.rs")).unwrap(), "a-team");
+        assert_eq!(std::fs::read_to_string(proj.join("c.rs")).unwrap(), "c-me", "사람이 고친 파일은 덮어쓰지 않음");
+        // 반영한 뒤에는 그 파일이 '사람이 고친 것'으로 보이지 않아야 한다
+        assert_eq!(pull_project_changes(&data, &proj, &staging, &protected), (vec![], vec!["c.rs".to_string()]));
+        assert_eq!(sh_quote("a'b c"), r"'a'\''b c'");
+    }
+
+    #[test]
+    fn team_written_skills_reach_the_next_turn_but_never_replace_human_docs() {
+        use crate::knowledge::{DocMeta, Mode, Scope};
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, proj) = (tmp.path().join("data"), tmp.path().join("proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let credentials = CredentialStore::open(data.join("credentials")).unwrap();
+        credentials.extra_save("GITHUB_TOKEN", "ghp_secret_value_1234").unwrap();
+        let d = TeamDriver {
+            project_dir: proj.clone(),
+            data_dir: data.clone(),
+            staging: staging_dir(&data, &proj),
+            credentials,
+            docker: DockerManager::connect(Default::default()).unwrap(),
+            goal: String::new(),
+            max_rounds: 1,
+            max_parallel: 1,
+            member_minutes: 5,
+            notify: Arc::new(|_| {}),
+            log: Arc::new(|_| {}),
+        };
+        let store = Store::new(&proj, &data);
+        store.save(Scope::Team, Some("human-doc"), DocMeta { title: "사람 문서".into(), mode: Mode::Always, ..Default::default() }, "사람이 씀").unwrap();
+        let draft = |name: &str, body: &str| protocol::SkillDraft { name: name.into(), description: "샘플을 추가할 때".into(), body: body.into() };
+        let saved = save_skills(&d, &[draft("Add-Sample", "1. cargo test\n토큰 ghp_secret_value_1234"), draft("human-doc", "덮어쓰기"), draft("../x", "경로"), draft("empty-body", " ")]);
+        assert_eq!(saved, ["add-sample"]);
+        let doc = store.get(Scope::Team, "add-sample").unwrap();
+        assert_eq!((doc.meta.mode, doc.meta.source.as_str()), (Mode::Skill, TEAM_SOURCE));
+        assert!(doc.body.contains("[가림]") && !doc.body.contains("ghp_secret_value_1234"), "토큰은 스킬에 남기지 않는다");
+        assert_eq!(store.get(Scope::Team, "human-doc").unwrap().body.trim(), "사람이 씀");
+        // 팀이 쓴 스킬은 팀이 다시 고칠 수 있고, 다음 턴에 넣는 파일에 들어간다
+        assert_eq!(save_skills(&d, &[draft("add-sample", "2. 새 절차")]), ["add-sample"]);
+        let files = agent_home_files(&store, "worker");
+        let skill = files.iter().find(|(p, _)| p == ".claude/skills/add-sample/SKILL.md").expect("스킬 파일");
+        assert!(skill.1.contains("2. 새 절차") && skill.1.contains("샘플을 추가할 때"));
     }
 
     #[test]

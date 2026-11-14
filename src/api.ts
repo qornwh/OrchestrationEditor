@@ -43,6 +43,33 @@ export interface CredentialInfo {
   masked: string | null;
 }
 
+/** 외부 도구(MCP)용 비밀값 한 줄. 값은 가려져 온다 */
+export interface ExtraSecretInfo {
+  name: string;
+  masked: string;
+}
+
+/** 프로젝트의 외부 도구(MCP) 설정 */
+export interface McpView {
+  raw: string;
+  file: string;
+  servers: string[];
+  /** 설정에 ${이름}으로 적혔지만 앱에 값이 없는 것 */
+  missing_secrets: string[];
+  problem: string | null;
+}
+
+/** 토큰 사용량 (한 턴 또는 합계) */
+export interface Usage {
+  input: number;
+  cache_write: number;
+  cache_read: number;
+  output: number;
+  /** API 요금 기준 환산값 (구독 계정이면 실제 청구액이 아님) */
+  cost_usd: number;
+  calls: number;
+}
+
 export interface CredentialOverview {
   dir: string;
   items: CredentialInfo[];
@@ -59,19 +86,55 @@ export interface AppSettings {
   /** 열려 있는 프로젝트 탭 (탭 순서) */
   recent_projects: string[];
   last_project: string | null;
+  /** 실행 환경 스냅샷 폴더. 비어 있으면 기본 위치 */
+  snapshot_dir: string;
 }
 
-export interface Role {
-  name: string;
-  provider: Provider;
-  can_write: boolean;
+/** 스냅샷 폴더 정보 (앱 설정 화면) */
+export interface SnapshotLocation {
+  dir: string;
+  is_default: boolean;
+  default_dir: string;
+  count: number;
+  bytes: number;
+  /** 방금 옮긴 파일 수와 옮기지 못한 파일 (바꿀 때만) */
+  moved: number;
+  failed: string[];
+}
+
+/** 팀이 쓸 Claude 모델. model 하나로 팀 전체를 정하고(빈 값이면 계정 기본),
+ *  자리별 값은 비우면 팀 공통 모델을 따른다. 예전의 역할 목록을 대신한다 */
+export interface TeamSeats {
+  model: string;
+  leader_model: string;
+  worker_model: string;
+  reviewer_model: string;
+}
+
+/** 팀의 고정 자리. 지식 문서의 "받을 자리"에도 이 값을 쓴다 */
+export const SEATS = [
+  { id: "leader", label: "리더", desc: "판단과 지시 · 읽기 전용", key: "leader_model" },
+  { id: "worker", label: "작업자", desc: "코드를 고침 · 리더가 필요한 만큼 투입", key: "worker_model" },
+  { id: "reviewer", label: "리뷰", desc: "최종 확인 · 읽기 전용", key: "reviewer_model" },
+] as const;
+
+/** 프로젝트 메모리: 팀이 실행마다 이어서 쓰는 노트와 공유 산출물 볼륨 */
+export interface ProjectMemory {
+  /** 팀 노트 (컨테이너 안에서는 /team/notes.md) */
+  notes: string;
+  /** 노트가 저장된 폴더 (프로젝트의 .orchestration/memory) */
+  dir: string;
+  /** 공유 산출물(/team/cache)이 쌓이는 Docker 볼륨 */
+  volume: string;
+  /** 팀이 일하는 중이라 고칠 수 없음 */
+  locked: boolean;
 }
 
 export interface ProjectSettings {
   project: { name: string };
   environment: { image: string; network: string[]; memory: string; cpus: number };
-  policy: { protected: string[]; merge: "branch" | "patch" };
-  roles: Role[];
+  policy: { protected: string[]; merge: "branch" | "patch"; auto_apply: boolean };
+  team: TeamSeats;
   /** 비어 있으면 Rust가 생략해서 보낸다 */
   meta?: { unconfirmed: string[] };
 }
@@ -191,7 +254,8 @@ export interface RunEvent {
 // ---- 팀 (리더 고정 + 팀원 자율 협업) ----
 
 export type TeamPhase = "idle" | "running" | "waiting_user" | "review" | "applied";
-export type MemberStatus = "idle" | "working" | "failed";
+// limited: 사용량 한도에 걸려 턴을 마치지 못함 (실패와 구분)
+export type MemberStatus = "idle" | "working" | "failed" | "limited";
 export type MsgKind = "say" | "assign" | "report" | "direct" | "user" | "question" | "verdict" | "system";
 
 export interface Member {
@@ -202,6 +266,12 @@ export interface Member {
   status: MemberStatus;
   task: string;
   turns: number;
+  /** 컨테이너 작업 ID (예전 기록에는 비어 있을 수 있음) */
+  container?: string;
+  /** 지금까지 쓴 토큰 (예전 기록에는 없음) */
+  usage?: Usage;
+  /** 지금 턴을 시작한 시각 (일하는 중일 때만) */
+  turn_started?: number | null;
 }
 
 export interface ChatMessage {
@@ -217,6 +287,15 @@ export interface ChatMessage {
   round: number;
   /** 팀원 보고일 때 턴을 어떻게 끝냈는지 */
   outcome: "ok" | "partial" | "failed" | "limit" | null;
+  /** 이 말을 만든 턴의 토큰 사용량 */
+  usage?: Usage | null;
+}
+
+/** 리더가 토큰이 필요한 외부 도구를 붙이려 할 때 사람에게 묻는 것 */
+export interface PendingSetup {
+  servers: { name: string; summary: string; why: string; secrets: string[] }[];
+  /** 앱에 아직 값이 없는 비밀값 이름 */
+  missing_secrets: string[];
 }
 
 export interface TeamState {
@@ -238,6 +317,11 @@ export interface TeamState {
   message: string | null;
   /** 사용량 한도로 멈췄으면 그 안내 */
   limit: string | null;
+  /** 리더가 지금까지 쓴 토큰 (예전 기록에는 없음) */
+  leader_usage?: Usage;
+  leader_started?: number | null;
+  /** 사람의 허용을 기다리는 외부 도구 연결 */
+  pending_setup?: PendingSetup | null;
 }
 
 /** 지난 실행 목록의 한 줄 */
@@ -252,6 +336,8 @@ export interface HistoryItem {
   stopped: boolean;
   limit: string | null;
   applied: number;
+  tokens: number;
+  cost_usd: number;
 }
 
 // ---- 지식베이스 ----
@@ -329,11 +415,19 @@ export const api = {
   projectParse: (raw: string) => invoke<ProjectSettings>("project_parse", { raw }),
   preflight: (path: string) => invoke<PreflightReport>("preflight_check", { path }),
   projectClose: (path: string) => invoke<AppSettings>("project_close", { path }),
+  mcpGet: (path: string) => invoke<McpView>("mcp_get", { path }),
+  /** 빈 문자열을 저장하면 MCP 설정 파일을 지운다 */
+  mcpSave: (path: string, raw: string) => invoke<McpView>("mcp_save", { path, raw }),
+  secretsList: () => invoke<ExtraSecretInfo[]>("secrets_list"),
+  secretSave: (name: string, secret: string) => invoke<ExtraSecretInfo>("secret_save", { name, secret }),
+  secretDelete: (name: string) => invoke<void>("secret_delete", { name }),
 
   teamState: (project: string) => invoke<TeamState>("team_state", { project }),
   teamStart: (project: string, goal: string) => invoke<TeamState>("team_start", { project, goal }),
   teamSay: (project: string, text: string) => invoke<TeamState>("team_say", { project, text }),
   teamStop: (project: string) => invoke<TeamState>("team_stop", { project }),
+  /** 리더가 붙이려는 외부 도구를 허용하거나 거절한다 (토큰 값은 먼저 secretSave로 저장) */
+  teamSetupAnswer: (project: string, allow: boolean) => invoke<TeamState>("team_setup_answer", { project, allow }),
   teamLogs: (project: string, who: string) => invoke<RunEvent[]>("team_logs", { project, who }),
   teamFileDiff: (project: string, path: string) => invoke<string>("team_file_diff", { project, path }),
   teamApply: (project: string, paths: string[]) => invoke<TeamState>("team_apply", { project, paths }),
@@ -342,6 +436,9 @@ export const api = {
   teamHistory: (project: string) => invoke<HistoryItem[]>("team_history", { project }),
   teamHistoryGet: (project: string, id: string) => invoke<TeamState>("team_history_get", { project, id }),
   teamHistoryLogs: (project: string, id: string, who: string) => invoke<RunEvent[]>("team_history_logs", { project, id, who }),
+  memoryGet: (project: string) => invoke<ProjectMemory>("memory_get", { project }),
+  memorySave: (project: string, notes: string) => invoke<void>("memory_save", { project, notes }),
+  memoryClearCache: (project: string) => invoke<void>("memory_clear_cache", { project }),
   /** 멈춘 팀을 같은 팀원·대화·작업본으로 이어서 돌린다. note는 리더에게 함께 전할 말 */
   teamResume: (project: string, note: string | null) => invoke<TeamState>("team_resume", { project, note }),
 
@@ -360,6 +457,9 @@ export const api = {
   envPrepare: (project: string) => invoke<EnvStatus>("env_prepare", { project }),
   envExport: (project: string, dest: string) => invoke<number>("env_export", { project, dest }),
   envImport: (project: string, src: string) => invoke<EnvStatus>("env_import", { project, src }),
+  snapshotLocationGet: () => invoke<SnapshotLocation>("snapshot_location_get"),
+  /** 폴더를 바꾸고 기존 스냅샷을 옮긴다. 빈 문자열이면 기본 위치로 */
+  snapshotLocationSet: (dir: string) => invoke<SnapshotLocation>("snapshot_location_set", { dir }),
 
   kbList: async (project: string) => {
     const o = await invoke<KbOverview>("kb_list", { project });

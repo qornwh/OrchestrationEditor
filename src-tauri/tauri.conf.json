@@ -31,6 +31,15 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "qornwh",
+    "category": "DeveloperTool",
+    "shortDescription": "AI 팀이 Docker 컨테이너 안에서 코드를 고치고, 승인한 결과만 프로젝트에 반영하는 데스크톱 앱",
+    "longDescription": "OrchestrationEditor는 Claude Code를 리더·작업자·리뷰로 이루어진 팀으로 묶어, 목표 하나를 주면 스스로 일을 나누고 서로 대화하며 진행하게 합니다. 모든 작업은 격리된 Docker 컨테이너의 사본에서 이루어지고, 사람이 확인하고 고른 파일만 실제 프로젝트에 반영됩니다.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

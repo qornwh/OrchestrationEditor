@@ -103,6 +103,99 @@ pub fn context_tar(project_dir: &Path) -> std::io::Result<Vec<u8>> {
     builder.into_inner()
 }
 
+// ---- 베이스 이미지 잠금 ----
+// Dockerfile의 `FROM rust:1-trixie` 같은 태그는 시간이 지나면 다른 이미지를 가리킨다. 그러면 설계도(태그)가 같아도
+// PC마다, 빌드한 날마다 내용물이 달라진다. 그래서 처음 빌드할 때 실제로 쓴 베이스 이미지의 digest를
+// `.orchestration/environment.lock`에 적어 두고, 다음 빌드(다른 PC 포함)부터는 그 digest로 받는다.
+// 잠금 파일은 environment 폴더 밖에 두어 내용 해시(이미지 태그)에 영향을 주지 않는다.
+// apt·npm 같은 빌드 중 내려받기는 잠그지 못한다. 완전히 같은 이미지가 필요하면 스냅샷을 옮긴다.
+
+pub const LOCK_FILE: &str = ".orchestration/environment.lock";
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, Serialize)]
+#[serde(default)]
+pub struct EnvLock {
+    /// Dockerfile에 적힌 이미지 → digest로 고정한 이름 (예: "rust:1-trixie" → "rust@sha256:…")
+    pub base: std::collections::BTreeMap<String, String>,
+}
+
+pub fn load_lock(project_dir: &Path) -> EnvLock {
+    fs::read_to_string(project_dir.join(LOCK_FILE)).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_lock(project_dir: &Path, lock: &EnvLock) -> std::io::Result<()> {
+    let body = toml::to_string_pretty(lock).map_err(std::io::Error::other)?;
+    let text = format!(
+        "# OrchestrationEditor가 자동으로 만든 파일. 실행 환경을 처음 빌드할 때 쓴 베이스 이미지입니다.\n\
+         # 다른 PC에서도 같은 베이스로 빌드되게 프로젝트와 함께 옮기세요. 베이스를 새로 받으려면 이 파일을 지우면 됩니다.\n{body}"
+    );
+    fs::write(project_dir.join(LOCK_FILE), text)
+}
+
+/// Dockerfile의 FROM 줄에서 잠글 수 있는 이미지 이름을 꺼낸다.
+/// 이미 digest로 고정된 것, 앞 단계 이름(`FROM builder`), `scratch`, 변수(`$BASE`)가 들어간 것은 뺀다.
+pub fn base_images(dockerfile: &str) -> Vec<String> {
+    let mut stages: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in dockerfile.lines() {
+        let Some((image, alias)) = parse_from(line) else { continue };
+        let skip = image.contains('@') || image.contains('$') || image.eq_ignore_ascii_case("scratch") || stages.iter().any(|s| s.eq_ignore_ascii_case(image));
+        if !skip && !out.iter().any(|o| o == image) {
+            out.push(image.to_string());
+        }
+        if let Some(a) = alias {
+            stages.push(a.to_string());
+        }
+    }
+    out
+}
+
+/// `FROM [--platform=…] 이미지 [AS 이름]` → (이미지, 단계 이름)
+fn parse_from(line: &str) -> Option<(&str, Option<&str>)> {
+    let mut words = line.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    let mut words = words.skip_while(|w| w.starts_with("--"));
+    let image = words.next()?;
+    let alias = match (words.next(), words.next()) {
+        (Some(k), Some(name)) if k.eq_ignore_ascii_case("AS") => Some(name),
+        _ => None,
+    };
+    Some((image, alias))
+}
+
+/// FROM 줄의 이미지를 잠금 파일의 digest로 바꾼 Dockerfile. 잠긴 것이 없으면 그대로.
+pub fn apply_lock(dockerfile: &str, lock: &EnvLock) -> String {
+    dockerfile
+        .lines()
+        .map(|line| match parse_from(line).and_then(|(image, _)| lock.base.get(image).map(|pinned| (image, pinned))) {
+            Some((image, pinned)) => line.replacen(image, pinned, 1),
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// 환경 폴더를 빌드 컨텍스트로 묶되, Dockerfile만 `dockerfile` 내용으로 바꿔 넣는다.
+pub fn context_tar_with(project_dir: &Path, dockerfile: &str) -> std::io::Result<Vec<u8>> {
+    let dir = env_dir(project_dir);
+    let mut files = Vec::new();
+    collect_files(&dir, &dir, &mut files)?;
+    files.sort();
+    let mut builder = tar::Builder::new(Vec::new());
+    for rel in &files {
+        let data = if rel == "Dockerfile" { dockerfile.as_bytes().to_vec() } else { fs::read(dir.join(rel))? };
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_mtime(0);
+        builder.append_data(&mut h, rel, &data[..])?;
+    }
+    builder.into_inner()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvStatus {
     pub has_dockerfile: bool,
@@ -147,6 +240,38 @@ impl DockerManager {
         } else {
             Err(DockerError::Prepare(format!("빌드가 끝났지만 이미지 {tag}를 찾지 못했습니다")))
         }
+    }
+
+    /// 프로젝트의 Dockerfile로 이미지를 빌드한다. 잠금 파일이 있으면 그 베이스 digest로 빌드하고,
+    /// 처음 보는 베이스는 빌드가 끝난 뒤 실제로 쓴 digest를 잠금 파일에 적는다.
+    pub async fn build_env_locked(&self, project_dir: &Path, tag: &str, mut log: impl FnMut(String)) -> DockerResult<()> {
+        let prep = |e: std::io::Error| DockerError::Prepare(format!("빌드 컨텍스트를 만들지 못했습니다: {e}"));
+        let dockerfile = fs::read_to_string(env_dir(project_dir).join("Dockerfile")).map_err(prep)?;
+        let mut lock = load_lock(project_dir);
+        let bases = base_images(&dockerfile);
+        for b in bases.iter().filter(|b| lock.base.contains_key(*b)) {
+            log(format!("베이스 이미지를 잠금 파일의 버전으로 받습니다: {b} → {}", lock.base[b]));
+        }
+        let context = context_tar_with(project_dir, &apply_lock(&dockerfile, &lock)).map_err(prep)?;
+        self.build_env_image(context, tag, &mut log).await?;
+
+        let mut added = false;
+        let unlocked: Vec<&String> = bases.iter().filter(|b| !lock.base.contains_key(*b)).collect();
+        for b in unlocked {
+            // 빌드가 받은 베이스 이미지의 저장소 digest (예: rust@sha256:…)
+            let digest = self.docker().inspect_image(b).await.ok().and_then(|i| i.repo_digests).and_then(|d| d.into_iter().next());
+            if let Some(d) = digest {
+                log(format!("베이스 이미지 버전을 잠급니다: {b} → {d}"));
+                lock.base.insert(b.clone(), d);
+                added = true;
+            }
+        }
+        if added {
+            if let Err(e) = save_lock(project_dir, &lock) {
+                log(format!("잠금 파일을 쓰지 못했습니다 (빌드는 끝났습니다): {e}"));
+            }
+        }
+        Ok(())
     }
 
     /// 이미지를 스냅샷 파일로 저장한다 (docker save). 임시 파일에 쓴 뒤 이름을 바꾼다.
@@ -244,6 +369,35 @@ mod tests {
         for bad in ["oe-env-x:latest", "oe-env-:0123456789ab", "node:22", "oe-env-X:0123456789ab"] {
             assert!(!is_app_env_image(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn base_images_are_found_and_locked() {
+        let df = "# 주석\nFROM --platform=linux/amd64 rust:1-trixie AS build\nRUN x\nFROM build AS test\nFROM debian:trixie-slim\nFROM scratch\nFROM node@sha256:abc\nFROM $BASE\n";
+        assert_eq!(base_images(df), ["rust:1-trixie", "debian:trixie-slim"]);
+        let mut lock = EnvLock::default();
+        lock.base.insert("rust:1-trixie".into(), "rust@sha256:1111".into());
+        let out = apply_lock(df, &lock);
+        assert!(out.contains("FROM --platform=linux/amd64 rust@sha256:1111 AS build"));
+        assert!(out.contains("FROM build AS test") && out.contains("FROM debian:trixie-slim") && out.contains("RUN x"));
+        assert_eq!(apply_lock(df, &EnvLock::default()), df);
+
+        let d = project_with(&[("Dockerfile", "FROM rust:1-trixie\n"), ("files/a.sh", "x")]);
+        let before = context_hash(d.path()).unwrap();
+        save_lock(d.path(), &lock).unwrap();
+        assert_eq!(load_lock(d.path()), lock);
+        assert_eq!(context_hash(d.path()).unwrap(), before, "잠금 파일은 이미지 태그를 바꾸지 않는다");
+        let tar_bytes = context_tar_with(d.path(), &apply_lock("FROM rust:1-trixie\n", &lock)).unwrap();
+        let mut archive = tar::Archive::new(&tar_bytes[..]);
+        let mut seen = Vec::new();
+        for e in archive.entries().unwrap() {
+            let mut e = e.unwrap();
+            let name = e.path().unwrap().to_string_lossy().to_string();
+            let mut body = String::new();
+            std::io::Read::read_to_string(&mut e, &mut body).unwrap();
+            seen.push((name, body));
+        }
+        assert!(seen.contains(&("Dockerfile".to_string(), "FROM rust@sha256:1111\n".to_string())) && seen.iter().any(|(n, _)| n == "files/a.sh"), "{seen:?}");
     }
 
     #[test]

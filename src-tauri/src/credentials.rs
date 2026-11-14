@@ -76,6 +76,13 @@ pub struct CredentialInfo {
     pub masked: Option<String>,
 }
 
+/// 외부 도구용 비밀값 한 줄 (화면용, 원문 없음)
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtraSecretInfo {
+    pub name: String,
+    pub masked: String,
+}
+
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -161,12 +168,81 @@ impl CredentialStore {
         Ok((var.to_string(), secret))
     }
 
-    /// 출력에서 가려야 할 모든 저장된 토큰.
+    /// 출력에서 가려야 할 모든 저장된 토큰 (공급자 토큰 + 외부 도구용 비밀값).
     pub fn all_secrets(&self) -> Vec<String> {
         Provider::ALL
             .iter()
             .filter_map(|p| self.load(*p).ok().flatten())
+            .chain(self.extra_all().into_iter().map(|(_, v)| v))
             .collect()
+    }
+
+    // ---- 외부 도구(MCP)용 비밀값 ----
+    // 이름을 붙여 저장한다 (예: GITHUB_TOKEN). 프로젝트의 mcp.json에는 `${GITHUB_TOKEN}`으로만 적고,
+    // 실제 값은 여기에만 둔다. 공급자 토큰과 같은 위치 규칙을 따른다.
+
+    fn extra_dir(&self) -> PathBuf {
+        self.dir.join("env")
+    }
+
+    fn extra_path(&self, name: &str) -> CredentialResult<PathBuf> {
+        let reserved = name.starts_with("CLAUDE_") || name.starts_with("ANTHROPIC_");
+        if !crate::settings::mcp::is_secret_name(name) || reserved {
+            return Err(CredentialError::Location(format!(
+                "비밀값 이름은 영문 대문자·숫자·_ 만 쓸 수 있고 CLAUDE_·ANTHROPIC_ 으로 시작할 수 없습니다: {name:?}"
+            )));
+        }
+        Ok(self.extra_dir().join(format!("{name}.token")))
+    }
+
+    pub fn extra_save(&self, name: &str, secret: &str) -> CredentialResult<ExtraSecretInfo> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Err(CredentialError::Empty);
+        }
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(CredentialError::TooLarge);
+        }
+        let target = self.extra_path(name)?;
+        fs::create_dir_all(self.extra_dir())?;
+        let tmp = target.with_extension("tmp");
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(secret.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &target)?;
+        Ok(ExtraSecretInfo { name: name.to_string(), masked: mask(secret) })
+    }
+
+    pub fn extra_delete(&self, name: &str) -> CredentialResult<()> {
+        match fs::remove_file(self.extra_path(name)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 저장된 (이름, 값) 전부. 이름순.
+    pub fn extra_all(&self) -> Vec<(String, String)> {
+        let Ok(entries) = fs::read_dir(self.extra_dir()) else { return vec![] };
+        let mut out: Vec<(String, String)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "token"))
+            .filter_map(|p| {
+                let name = p.file_stem()?.to_string_lossy().to_string();
+                let value = fs::read_to_string(&p).ok()?.trim().to_string();
+                (!value.is_empty() && crate::settings::mcp::is_secret_name(&name)).then_some((name, value))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 화면용 목록. 값은 가려서 준다.
+    pub fn extra_list(&self) -> Vec<ExtraSecretInfo> {
+        self.extra_all().into_iter().map(|(name, v)| ExtraSecretInfo { name, masked: mask(&v) }).collect()
     }
 
     /// 저장 폴더가 `project_dir` 안에 있으면 거부한다. 프로젝트를 등록할 때 호출해서,
@@ -261,6 +337,21 @@ mod tests {
         );
         s.save(Provider::Codex, "{\"auth\":1}").unwrap();
         assert!(matches!(s.exec_env(Provider::Codex), Err(CredentialError::NoEnvInjection(_))));
+    }
+
+    #[test]
+    fn extra_secrets_are_named_masked_and_redacted() {
+        let (_d, s) = store();
+        assert!(s.extra_list().is_empty());
+        assert!(s.extra_save("lower", "x").is_err() && s.extra_save("../X", "x").is_err() && s.extra_save("CLAUDE_CODE_OAUTH_TOKEN", "x").is_err());
+        s.extra_save("GITHUB_TOKEN", " ghp_abcdefgh1234 ").unwrap();
+        s.extra_save("API_KEY", "key-00000000").unwrap();
+        let list = s.extra_list();
+        assert_eq!(list.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["API_KEY", "GITHUB_TOKEN"]);
+        assert!(!serde_json::to_string(&list).unwrap().contains("ghp_abcdefgh1234"));
+        assert!(s.all_secrets().contains(&"ghp_abcdefgh1234".to_string()), "출력에서 가릴 목록에 들어가야 함");
+        s.extra_delete("API_KEY").unwrap();
+        assert_eq!(s.extra_all(), vec![("GITHUB_TOKEN".to_string(), "ghp_abcdefgh1234".to_string())]);
     }
 
     #[test]

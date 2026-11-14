@@ -138,10 +138,9 @@ pub async fn make_plan(ctx: &RunContext<'_>, req: PlanRequest<'_>, emit: &mut (d
         return Err(RunError::Invalid("목표를 입력하세요".into()));
     }
     let settings = load_settings(ctx.project_dir)?;
-    let roles: Vec<(String, bool)> = settings.roles.iter().map(|r| (r.name.clone(), r.can_write)).collect();
-    if !roles.iter().any(|(_, w)| *w) {
-        return Err(RunError::Invalid("파일을 고칠 수 있는 역할이 없습니다. 프로젝트 설정에서 역할을 추가하세요".into()));
-    }
+    // 예전 계획 모드도 팀의 고정 자리(작업자·리뷰)를 그대로 쓴다
+    use crate::settings::project::{REVIEWER_SEAT, WORKER_SEAT};
+    let roles: Vec<(String, bool)> = vec![(WORKER_SEAT.into(), true), (REVIEWER_SEAT.into(), false)];
     let previous = match req.previous {
         Some(f) => Some(plan::load(ctx.project_dir, f)?),
         None => None,

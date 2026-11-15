@@ -8,7 +8,8 @@
 // - 지난 실행: 새로 시작하거나 처음으로 돌아갈 때 보관한 실행을 목록에서 골라 읽기 전용으로 다시 본다
 //   (대화 기록, 팀원 카드와 팀원별 기록, 작업 흐름 그림). 앱을 다시 켜도 남는다.
 import { listen } from "@tauri-apps/api/event";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { api, errorText, type ChatMessage, type HistoryItem, type Member, type PendingSetup, type RunEvent, type TeamSeats, type TeamState, type Usage, SEATS } from "./api";
 import { $, busy, el } from "./dom";
@@ -36,6 +37,69 @@ let ticker: number | undefined;
 let lastPhase: TeamState["phase"] | null = null;
 
 const projectPath = () => state.project?.path ?? null;
+
+// ---- 첨부 파일 ----
+// 목표와 대화에 이미지·파일을 붙인다: 버튼으로 고르기, 붙여넣기(화면 캡처), 창에 끌어다 놓기.
+// 보낼 때 앱이 팀 공유 폴더(/team/inbox)에 넣고 메시지에 경로를 적어 준다.
+
+/** 다음에 보낼 말에 붙일 파일 (PC 경로) */
+let attached: string[] = [];
+
+const fileName = (p: string) => p.split(/[\\/]/).pop() || p;
+
+function drawAttached() {
+  for (const id of ["team-files", "team-goal-files"]) {
+    const box = document.getElementById(id);
+    if (!box) continue;
+    box.hidden = attached.length === 0;
+    box.replaceChildren(
+      ...attached.map((p) => {
+        const x = el("button", { type: "button", className: "chip-x", textContent: "×", title: "빼기" });
+        x.setAttribute("aria-label", `${fileName(p)} 빼기`);
+        x.addEventListener("click", () => {
+          attached = attached.filter((a) => a !== p);
+          drawAttached();
+        });
+        return el("span", { className: "file-chip", title: p }, fileName(p), x);
+      }),
+    );
+  }
+}
+
+function addFiles(paths: string[]) {
+  for (const p of paths) if (!attached.includes(p)) attached.push(p);
+  drawAttached();
+}
+
+async function pickAttachments() {
+  const picked = await open({ multiple: true, title: "팀에 보여 줄 이미지·파일" });
+  if (Array.isArray(picked)) addFiles(picked);
+  else if (typeof picked === "string") addFiles([picked]);
+}
+
+/** 붙여넣은 이미지(화면 캡처 등)를 파일로 저장해 첨부한다. 글자 붙여넣기는 그대로 둔다 */
+async function onPaste(e: ClipboardEvent) {
+  const path = projectPath();
+  const files = [...(e.clipboardData?.files ?? [])];
+  if (!path || files.length === 0) return;
+  e.preventDefault();
+  for (const f of files) {
+    try {
+      const data = Array.from(new Uint8Array(await f.arrayBuffer()));
+      addFiles([await api.teamSavePaste(path, f.name || "붙여넣은-이미지.png", data)]);
+    } catch (err) {
+      lastError = errorText(err);
+      message(lastError);
+    }
+  }
+}
+
+/** 적은 줄 수에 맞춰 입력창 높이를 늘린다 (너무 길면 안에서 스크롤) */
+function fitSay() {
+  const t = $<HTMLTextAreaElement>("team-say");
+  t.style.height = "auto";
+  t.style.height = `${Math.min(t.scrollHeight, 200)}px`;
+}
 
 // ---- 토큰 사용량 ----
 
@@ -220,7 +284,7 @@ function draw() {
     drawSide();
     drawFlow($("team-flow"), t, { colorKey, roleOf, onPick: jumpTo });
     // 팀이 멈춘 뒤에는 같은 입력창이 "이어서 하기"가 된다 (적은 말은 리더에게 함께 전한다)
-    const say = $<HTMLInputElement>("team-say");
+    const say = $<HTMLTextAreaElement>("team-say");
     say.disabled = !live && !done;
     say.placeholder =
       t.pending_setup
@@ -231,8 +295,9 @@ function draw() {
           ? "팀에 한마디 (리더가 다음 차례에 받습니다)"
           : "이어서 할 때 리더에게 전할 말 (비워 둬도 됩니다)";
     $("team-say-form").classList.toggle("asking", t.phase === "waiting_user");
-    const sayBtn = $("team-say-form").querySelector("button") as HTMLButtonElement;
+    const sayBtn = $("team-say-form").querySelector('button[type="submit"]') as HTMLButtonElement;
     sayBtn.disabled = !live && !done;
+    $<HTMLButtonElement>("team-attach").disabled = !live && !done;
     sayBtn.textContent = done ? "이어서 하기" : "보내기";
   }
   if (done) void drawReview();
@@ -697,22 +762,34 @@ async function drawReview() {
 async function resume() {
   const path = projectPath();
   if (!path) return;
-  const input = $<HTMLInputElement>("team-say");
+  const input = $<HTMLTextAreaElement>("team-say");
   const note = input.value.trim();
-  input.value = "";
-  await withState(api.teamResume(path, note || null));
+  // 실패하면(예: Docker가 꺼져 있음) 적은 말과 붙인 파일을 그대로 둔다
+  if (await withState(api.teamResume(path, note || null, attached))) clearSay();
+}
+
+function clearSay() {
+  $<HTMLTextAreaElement>("team-say").value = "";
+  attached = [];
+  drawAttached();
+  fitSay();
 }
 
 // ---- 동작 ----
 
-async function withState(p: Promise<TeamState>) {
+/** 명령을 부르고 화면을 다시 그린다. 성공했으면 true (입력창은 성공했을 때만 비운다) */
+async function withState(p: Promise<TeamState>): Promise<boolean> {
   try {
     team = await p;
     lastError = null;
     draw();
+    return true;
   } catch (e) {
     lastError = errorText(e);
     await renderTeam();
+    // renderTeam이 오류 줄을 지우지 않게 다시 보여 준다
+    message(lastError);
+    return false;
   }
 }
 
@@ -739,7 +816,10 @@ export function initTeam() {
       }
       logs.clear();
       focused = null;
-      await withState(api.teamStart(path, goal));
+      if (await withState(api.teamStart(path, goal, attached))) {
+        attached = [];
+        drawAttached();
+      }
     }),
   );
 
@@ -755,14 +835,33 @@ export function initTeam() {
 
   $("team-say-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const input = $<HTMLInputElement>("team-say");
+    const input = $<HTMLTextAreaElement>("team-say");
     const text = input.value.trim();
     const path = projectPath();
     if (!path) return;
     if (team?.phase === "review" || team?.phase === "applied") return void resume();
-    if (!text) return;
-    input.value = "";
-    void withState(api.teamSay(path, text));
+    if (!text && attached.length === 0) return;
+    void withState(api.teamSay(path, text, attached)).then((ok) => ok && clearSay());
+  });
+
+  // Enter로 보내고 Shift+Enter로 줄을 바꾼다. 한글 조합 중의 Enter는 글자 확정이므로 보내지 않는다
+  const sayBox = $<HTMLTextAreaElement>("team-say");
+  sayBox.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    ($("team-say-form") as HTMLFormElement).requestSubmit();
+  });
+  sayBox.addEventListener("input", fitSay);
+  sayBox.addEventListener("paste", (e) => void onPaste(e));
+  $("team-goal").addEventListener("paste", (e) => void onPaste(e as ClipboardEvent));
+  for (const id of ["team-attach", "team-goal-attach"]) {
+    const b = $<HTMLButtonElement>(id);
+    b.addEventListener("click", () => busy(b, pickAttachments));
+  }
+  // 실행 탭에서 창에 파일을 끌어다 놓으면 첨부한다 (지식 탭의 가져오기와 겹치지 않는다)
+  void getCurrentWebview().onDragDropEvent((event) => {
+    if (current !== "run" || !projectPath() || viewing) return;
+    if (event.payload.type === "drop") addFiles(event.payload.paths);
   });
 
   const stop = $<HTMLButtonElement>("team-stop");
@@ -805,6 +904,8 @@ export function initTeam() {
     focused = null;
     viewing = null;
     viewLogs.clear();
+    attached = [];
+    drawAttached();
     $<HTMLTextAreaElement>("team-goal").value = "";
     if (current === "run") void renderTeam();
   });

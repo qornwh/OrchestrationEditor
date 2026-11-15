@@ -99,14 +99,110 @@ fn driver(app: &AppHandle, state: &AppState, project: &str, dir: PathBuf, goal: 
     }
 }
 
+/// Docker Desktop이 설치된 자리 (기본 설치 경로)
+const DOCKER_DESKTOP: &str = r"C:\Program Files\Docker\Docker\Docker Desktop.exe";
+/// Docker가 꺼져 있을 때 켜고 기다리는 최대 시간(초)
+const DOCKER_WAIT_SECS: u64 = 120;
+
 /// 시작 전에 꼭 필요한 것(Docker 연결, Claude 토큰)을 확인한다.
+/// Docker가 꺼져 있으면 사람에게 켜라고 하기 전에 Docker Desktop을 직접 켜고 준비될 때까지 기다린다.
 async fn check_ready(state: &AppState) -> CmdResult<DockerManager> {
     let docker = manager(state)?;
     if !docker.engine_status().await.reachable {
-        return Err(RunError::Invalid("Docker에 연결할 수 없습니다. Docker Desktop을 실행하세요".into()).into());
+        let exe = Path::new(DOCKER_DESKTOP);
+        if !exe.is_file() || std::process::Command::new(exe).spawn().is_err() {
+            return Err(RunError::Invalid("Docker에 연결할 수 없습니다. Docker Desktop을 실행하세요".into()).into());
+        }
+        let mut ready = false;
+        for _ in 0..DOCKER_WAIT_SECS / 3 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if docker.engine_status().await.reachable {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            return Err(RunError::Invalid(format!("Docker Desktop을 켰지만 {DOCKER_WAIT_SECS}초 안에 준비되지 않았습니다. 잠시 뒤 다시 눌러 주세요 (적은 내용은 그대로 있습니다)")).into());
+        }
     }
     state.credentials.exec_env(crate::credentials::Provider::Claude)?;
     Ok(docker)
+}
+
+// ---- 첨부 파일 ----
+
+const MAX_ATTACH_FILES: usize = 10;
+const MAX_ATTACH_BYTES: u64 = 25 * 1024 * 1024;
+
+/// 첨부 파일 사본을 두는 폴더: 앱 데이터/runs/<프로젝트>/team/attachments
+fn attach_dir(state: &AppState, dir: &Path) -> PathBuf {
+    team_dir(&state.data_dir, dir).join("attachments")
+}
+
+/// 컨테이너에 그대로 쓸 수 있는 파일 이름으로 바꾼다 (영문·숫자·한글 등 글자와 . - _ 만 남긴다)
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() { "file".into() } else { cleaned.chars().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect() }
+}
+
+/// 폴더 안에서 겹치지 않는 이름 (같은 이름이 있으면 앞에 번호를 붙인다)
+fn free_name(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    (2..).map(|n| format!("{n}-{name}")).find(|n| !dir.join(n).exists()).expect("unbounded")
+}
+
+/// 사람이 붙인 파일(호스트 경로)을 앱 데이터에 복사해 두고, 메시지 끝에 붙일 안내문을 돌려준다.
+/// 실제로 팀 공유 폴더에 넣는 것은 리더의 다음 턴이 시작될 때다.
+fn attach(state: &AppState, dir: &Path, h: &TeamHandle, files: &[String]) -> CmdResult<String> {
+    if files.is_empty() {
+        return Ok(String::new());
+    }
+    if files.len() > MAX_ATTACH_FILES {
+        return Err(RunError::Invalid(format!("파일은 한 번에 {MAX_ATTACH_FILES}개까지 붙일 수 있습니다")).into());
+    }
+    let dest = attach_dir(state, dir);
+    std::fs::create_dir_all(&dest).map_err(|e| RunError::Invalid(format!("첨부 폴더를 만들지 못했습니다: {e}")))?;
+    let mut copied = Vec::new();
+    for f in files {
+        let src = Path::new(f.trim());
+        let size = std::fs::metadata(src).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let Some(size) = size else {
+            return Err(RunError::Invalid(format!("붙일 파일을 찾을 수 없습니다: {f}")).into());
+        };
+        if size > MAX_ATTACH_BYTES {
+            return Err(RunError::Invalid(format!("파일이 너무 큽니다 (25MB까지): {f}")).into());
+        }
+        let name = free_name(&dest, &safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        let to = dest.join(&name);
+        // 붙여넣은 화면 캡처는 이미 이 폴더에 있다
+        if src != to {
+            std::fs::copy(src, &to).map_err(|e| RunError::Invalid(format!("{f} 복사 실패: {e}")))?;
+        }
+        copied.push((name, to));
+    }
+    let list: Vec<String> = copied.iter().map(|(n, _)| format!("- {}/{n}", runner::INBOX_DIR)).collect();
+    if let Ok(mut p) = h.pending_files.lock() {
+        p.extend(copied.into_iter().map(|(_, to)| to));
+    }
+    Ok(format!("\n\n첨부 파일 (Read 도구로 열어 볼 수 있습니다. 이미지도 됩니다):\n{}", list.join("\n")))
+}
+
+/// 붙여넣은 이미지(클립보드의 화면 캡처 등)를 파일로 저장하고 그 경로를 돌려준다. 보낼 때 다른 첨부 파일과 같이 다룬다.
+#[tauri::command]
+pub fn team_save_paste(state: State<'_, AppState>, project: String, name: String, data: Vec<u8>) -> CmdResult<String> {
+    let dir = project_dir(&project)?;
+    if data.is_empty() || data.len() as u64 > MAX_ATTACH_BYTES {
+        return Err(RunError::Invalid("붙여넣은 내용이 비었거나 너무 큽니다 (25MB까지)".into()).into());
+    }
+    let dest = attach_dir(&state, &dir);
+    std::fs::create_dir_all(&dest).map_err(|e| RunError::Invalid(format!("첨부 폴더를 만들지 못했습니다: {e}")))?;
+    let name = free_name(&dest, &format!("{}-{}", crate::run::session::now(), safe_file_name(&name)));
+    let path = dest.join(name);
+    std::fs::write(&path, data).map_err(|e| RunError::Invalid(format!("붙여넣은 내용을 저장하지 못했습니다: {e}")))?;
+    Ok(path.display().to_string())
 }
 
 fn busy(s: &TeamState) -> bool {
@@ -120,7 +216,7 @@ pub fn team_state(state: State<'_, AppState>, project: String) -> TeamState {
 
 /// 목표를 주고 팀을 시작한다. 실행 환경은 루프 안에서 자동으로 준비한다.
 #[tauri::command]
-pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: String, goal: String) -> CmdResult<TeamState> {
+pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: String, goal: String, files: Option<Vec<String>>) -> CmdResult<TeamState> {
     let dir = project_dir(&project)?;
     let goal = goal.trim().to_string();
     if goal.is_empty() {
@@ -149,6 +245,8 @@ pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: Str
     // 지난 실행의 대화·기록은 지우지 않고 history로 옮겨 둔다 (실행 탭의 "지난 실행"에서 다시 볼 수 있다)
     h.archive();
     h.reset();
+    // 목표에 붙인 파일은 리더의 첫 턴이 시작될 때 /team/inbox에 들어간다
+    let goal = format!("{goal}{}", attach(&state, &dir, &h, &files.unwrap_or_default())?);
     let s = h.update(|s| {
         *s = TeamState {
             phase: TeamPhase::Running,
@@ -170,7 +268,7 @@ pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: Str
 /// 팀원·대화·팀 작업본·Claude 세션을 그대로 두고, 리더가 지금까지의 요약을 받아 다음 라운드부터 이어 간다.
 /// 결과를 일부 반영한 뒤에도 이어 갈 수 있다 (팀 작업본이 기준이다).
 #[tauri::command]
-pub async fn team_resume(app: AppHandle, state: State<'_, AppState>, project: String, note: Option<String>) -> CmdResult<TeamState> {
+pub async fn team_resume(app: AppHandle, state: State<'_, AppState>, project: String, note: Option<String>, files: Option<Vec<String>>) -> CmdResult<TeamState> {
     let dir = project_dir(&project)?;
     let h = handle(&state, &project);
     let before = h.snapshot();
@@ -184,7 +282,8 @@ pub async fn team_resume(app: AppHandle, state: State<'_, AppState>, project: St
     engine::load_settings(&dir)?;
     let docker = check_ready(&state).await?;
 
-    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let attached = attach(&state, &dir, &h, &files.unwrap_or_default())?;
+    let note = Some(format!("{}{attached}", note.unwrap_or_default().trim()).trim().to_string()).filter(|n| !n.is_empty());
     if let (Some(n), Ok(mut inbox)) = (&note, h.user_inbox.lock()) {
         inbox.push(n.clone());
     }
@@ -210,15 +309,16 @@ pub async fn team_resume(app: AppHandle, state: State<'_, AppState>, project: St
 
 /// 사람이 대화에 끼어든다. 리더가 다음 턴에 받는다 (질문을 기다리던 중이면 바로 이어 간다).
 #[tauri::command]
-pub fn team_say(app: AppHandle, state: State<'_, AppState>, project: String, text: String) -> CmdResult<TeamState> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
+pub fn team_say(app: AppHandle, state: State<'_, AppState>, project: String, text: String, files: Option<Vec<String>>) -> CmdResult<TeamState> {
+    let files = files.unwrap_or_default();
+    if text.trim().is_empty() && files.is_empty() {
         return Err(RunError::Invalid("보낼 말을 적어 주세요".into()).into());
     }
     let h = handle(&state, &project);
     if !busy(&h.snapshot()) {
         return Err(RunError::Invalid("팀이 일하는 중일 때만 말을 보낼 수 있습니다".into()).into());
     }
+    let text = format!("{}{}", text.trim(), attach(&state, &project_dir(&project)?, &h, &files)?).trim().to_string();
     if let Ok(mut inbox) = h.user_inbox.lock() {
         inbox.push(text.clone());
     }

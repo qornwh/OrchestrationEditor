@@ -72,6 +72,7 @@ pub fn run() {
             team_commands::team_say,
             team_commands::team_stop,
             team_commands::team_setup_answer,
+            team_commands::team_save_paste,
             team_commands::team_logs,
             team_commands::team_file_diff,
             team_commands::team_apply,

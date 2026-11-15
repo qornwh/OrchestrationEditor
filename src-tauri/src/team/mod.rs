@@ -78,6 +78,9 @@ pub struct Member {
     /// 지금 턴을 시작한 시각 (일하는 중일 때만)
     #[serde(default)]
     pub turn_started: Option<u64>,
+    /// Claude가 마지막으로 알려 준 세션 누적 비용 (턴 비용을 빼서 구하는 데 쓴다)
+    #[serde(default)]
+    pub cost_seen: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +182,8 @@ pub struct TeamState {
     pub leader_started: Option<u64>,
     /// 사람의 허용을 기다리는 외부 도구 연결 (기다리는 동안만)
     pub pending_setup: Option<PendingSetup>,
+    /// 리더 세션의 마지막 누적 비용 (`Member::cost_seen`과 같은 쓰임)
+    pub leader_cost_seen: Option<f64>,
 }
 
 impl Default for TeamState {
@@ -205,6 +210,7 @@ impl Default for TeamState {
             leader_usage: Usage::default(),
             leader_started: None,
             pending_setup: None,
+            leader_cost_seen: None,
         }
     }
 }
@@ -232,6 +238,35 @@ impl TeamState {
         self.members.iter_mut().find(|m| m.name == name)
     }
 
+    /// 예전 기록 고치기: 턴마다 세션 누적 비용을 그대로 더해 비용이 몇 배로 부풀려져 있던 기록을
+    /// 턴별 비용으로 다시 계산한다. (누적값을 기억하기 전의 기록에만 한 번 적용된다.)
+    pub fn repair_costs(&mut self) {
+        let leader = protocol::LEADER;
+        let names: Vec<(String, bool)> = std::iter::once((leader.to_string(), self.leader_cost_seen.is_none() && !self.leader_usage.is_empty()))
+            .chain(self.members.iter().map(|m| (m.name.clone(), m.cost_seen.is_none() && !m.usage.is_empty())))
+            .collect();
+        for (name, needs) in names {
+            if !needs {
+                continue;
+            }
+            let mut seen: Option<f64> = None;
+            let mut total = 0.0;
+            for msg in self.messages.iter_mut().filter(|m| m.from == name) {
+                if let Some(u) = msg.usage.as_mut() {
+                    u.cost_usd = turn_cost(&mut seen, true, u.cost_usd);
+                    total += u.cost_usd;
+                }
+            }
+            if name == leader {
+                self.leader_usage.cost_usd = total;
+                self.leader_cost_seen = seen.or(Some(0.0));
+            } else if let Some(m) = self.member_mut(&name) {
+                m.usage.cost_usd = total;
+                m.cost_seen = seen.or(Some(0.0));
+            }
+        }
+    }
+
     /// 팀 전체가 쓴 토큰 (리더 + 모든 팀원)
     pub fn total_usage(&self) -> Usage {
         let mut u = self.leader_usage;
@@ -240,6 +275,18 @@ impl TeamState {
         }
         u
     }
+}
+
+/// Claude는 결과 줄의 비용을 **세션 누적값**으로 알려 준다 (세션을 이어 가면 앞 턴의 비용이 계속 들어 있다).
+/// 토큰 수는 그 턴의 것만 온다. 그래서 턴 비용은 지난번 누적값을 빼서 구한다.
+/// 세션이 바뀌었거나 누적값이 줄었으면(새 세션) 알려 준 값을 그대로 턴 비용으로 본다.
+pub fn turn_cost(seen: &mut Option<f64>, same_session: bool, reported: f64) -> f64 {
+    let cost = match *seen {
+        Some(prev) if same_session && reported >= prev => reported - prev,
+        _ => reported,
+    };
+    *seen = Some(reported);
+    cost
 }
 
 /// 디스크에 남기는 팀 기록. 화면용 상태에 더해, 화면에 보내지 않는 값(Claude 세션, 받은 메시지, 컨테이너 이름)도 담는다.
@@ -283,6 +330,8 @@ pub struct TeamHandle {
     pub user_inbox: Mutex<Vec<String>>,
     /// 외부 도구 연결을 허용할지에 대한 사람의 답 (기다리는 루프가 꺼내 간다)
     pub setup_answer: Mutex<Option<bool>>,
+    /// 사람이 말에 붙인 파일 가운데 아직 팀 공유 폴더(/team/inbox)에 넣지 않은 것 (앱 데이터 안의 사본 경로)
+    pub pending_files: Mutex<Vec<std::path::PathBuf>>,
     /// 사람의 말이나 중지 요청이 오면 기다리던 루프를 깨운다
     pub wake: tokio::sync::Notify,
     /// 사람·팀원별 실시간 기록 (화면에서 팀원을 누르면 보여 준다)
@@ -362,7 +411,10 @@ pub fn read_logs(path: &std::path::Path) -> HashMap<String, Vec<RunEvent>> {
 /// 기록 파일에서 팀 상태를 그대로 읽는다 (지난 실행 보기용, 고치지 않음)
 pub fn read_state(path: &std::path::Path) -> Option<TeamState> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Saved>(&text).ok().map(TeamState::from_saved)
+    serde_json::from_str::<Saved>(&text).ok().map(TeamState::from_saved).map(|mut s| {
+        s.repair_costs();
+        s
+    })
 }
 
 /// 지난 실행 목록의 한 줄
@@ -421,6 +473,7 @@ impl TeamHandle {
             cancel: AtomicBool::new(false),
             user_inbox: Mutex::new(vec![]),
             setup_answer: Mutex::new(None),
+            pending_files: Mutex::new(vec![]),
             wake: tokio::sync::Notify::new(),
             logs: Mutex::new(HashMap::new()),
             staging_lock: tokio::sync::Mutex::new(()),
@@ -435,6 +488,7 @@ impl TeamHandle {
         let saved = std::fs::read_to_string(&save_to).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok());
         if let Some(saved) = saved {
             let mut s = TeamState::from_saved(saved);
+            s.repair_costs();
             if matches!(s.phase, TeamPhase::Running | TeamPhase::WaitingUser) {
                 s.phase = TeamPhase::Review;
                 s.leader_working = false;
@@ -536,6 +590,9 @@ impl TeamHandle {
         if let Ok(mut u) = self.user_inbox.lock() {
             u.clear();
         }
+        if let Ok(mut f) = self.pending_files.lock() {
+            f.clear();
+        }
     }
 }
 
@@ -548,6 +605,32 @@ impl Default for TeamHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_is_cumulative_per_session_and_old_records_are_repaired() {
+        let mut seen = None;
+        assert_eq!(turn_cost(&mut seen, false, 12.0), 12.0, "처음 본 세션은 그대로");
+        assert_eq!(turn_cost(&mut seen, true, 12.5), 0.5, "이어 간 세션은 늘어난 만큼만");
+        assert_eq!(turn_cost(&mut seen, false, 3.0), 3.0, "새 세션");
+        assert_eq!(turn_cost(&mut seen, true, 1.0), 1.0, "누적값이 줄었으면 새 세션으로 본다");
+
+        // 누적값을 그대로 더해 둔 예전 기록
+        let mut s = TeamState::default();
+        let u = |cost: f64| Usage { output: 10, cost_usd: cost, ..Usage::default() };
+        for (from, cost) in [("리더", 10.0), ("코어", 40.0), ("리더", 10.5), ("코어", 43.0), ("리더", 11.0)] {
+            let id = s.push(from, None, MsgKind::Say, "x");
+            s.messages.iter_mut().find(|m| m.id == id).unwrap().usage = Some(u(cost));
+        }
+        s.leader_usage = u(31.5);
+        s.members.push(Member { name: "코어".into(), role: "worker".into(), can_write: true, color: 1, status: MemberStatus::Idle, task: String::new(), turns: 2, session: None, inbox: vec![], container: String::new(), usage: u(83.0), turn_started: None, cost_seen: None });
+        s.repair_costs();
+        assert_eq!((s.leader_usage.cost_usd, s.leader_cost_seen), (11.0, Some(11.0)));
+        assert_eq!((s.members[0].usage.cost_usd, s.members[0].cost_seen), (43.0, Some(43.0)));
+        assert_eq!(s.messages.iter().map(|m| m.usage.unwrap().cost_usd).collect::<Vec<_>>(), [10.0, 40.0, 0.5, 3.0, 0.5]);
+        assert_eq!(s.total_usage().cost_usd, 54.0);
+        s.repair_costs();
+        assert_eq!(s.total_usage().cost_usd, 54.0, "두 번 고치지 않는다");
+    }
 
     #[test]
     fn message_ids_increase() {
@@ -613,6 +696,7 @@ mod tests {
                 container: "team-abc-m1".into(),
                 usage: Usage { output: 10, ..Usage::default() },
                 turn_started: None,
+                cost_seen: None,
             });
         });
         // 앱이 다시 켜진 것처럼 파일에서 되살린다
@@ -641,6 +725,7 @@ mod tests {
             container: "team-1-m1".into(),
             usage: Usage::default(),
             turn_started: None,
+            cost_seen: None,
         };
         let json = serde_json::to_string(&m).unwrap();
         assert!(!json.contains("secret-session") && !json.contains("\"x\""));

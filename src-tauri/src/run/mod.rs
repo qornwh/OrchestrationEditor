@@ -188,7 +188,8 @@ pub struct Usage {
     /// 캐시에서 읽은 입력 토큰 (세션을 이어 갈수록 커진다)
     pub cache_read: u64,
     pub output: u64,
-    /// Claude가 알려 준 비용 (API 요금 기준 환산값, 구독 계정이면 실제 청구액이 아니다)
+    /// Claude가 알려 준 비용 (API 요금 기준 환산값, 구독 계정이면 실제 청구액이 아니다).
+    /// 결과 줄에서 읽은 직후에는 **세션 누적값**이다. 팀 기록에 넣을 때 `team::turn_cost`로 턴 비용으로 바꾼다
     pub cost_usd: f64,
     /// 모델을 부른 횟수 (도구 호출마다 한 번씩 는다)
     pub calls: u64,
@@ -349,7 +350,8 @@ pub fn parse_stream_line(task: &str, line: &str) -> Vec<RunEvent> {
             let text = v.get("result").and_then(|r| r.as_str()).unwrap_or("").to_string();
             let secs = v.get("duration_ms").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
             let mut out = vec![ev(if is_error { "error" } else { "result" }, text)];
-            let used = usage_of(line).filter(|u| !u.is_empty()).map(|u| format!(" · {}", u.summary())).unwrap_or_default();
+            // 기록 줄의 비용은 Claude가 준 세션 누적값이라 "세션 누적"이라고 밝혀 적는다
+            let used = usage_of(line).filter(|u| !u.is_empty()).map(|u| format!(" · {}", u.summary().replace("약 $", "세션 누적 약 $"))).unwrap_or_default();
             out.push(ev("info", format!("턴 종료 · {secs:.0}초{used}")));
             out
         }
@@ -491,6 +493,7 @@ mod tests {
         assert_eq!((u.input, u.cache_write, u.cache_read, u.output, u.calls), (100, 2000, 1_200_000, 900, 7));
         assert_eq!(u.total(), 1_203_000);
         assert!(parse_stream_line("t", line)[1].text.contains("토큰 1.20M") && u.summary().contains("약 $1.50"));
+        assert!(parse_stream_line("t", line)[1].text.contains("세션 누적 약 $1.50"));
         assert!(usage_of(r#"{"type":"assistant"}"#).is_none());
         let mut sum = Usage::default();
         sum.add(&u);

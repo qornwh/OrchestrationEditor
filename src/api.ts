@@ -423,8 +423,11 @@ export const api = {
   secretDelete: (name: string) => invoke<void>("secret_delete", { name }),
 
   teamState: (project: string) => invoke<TeamState>("team_state", { project }),
-  teamStart: (project: string, goal: string) => invoke<TeamState>("team_start", { project, goal }),
-  teamSay: (project: string, text: string) => invoke<TeamState>("team_say", { project, text }),
+  /** files: 함께 붙일 파일의 PC 경로. 팀은 /team/inbox에서 본다 */
+  teamStart: (project: string, goal: string, files: string[]) => invoke<TeamState>("team_start", { project, goal, files }),
+  teamSay: (project: string, text: string, files: string[]) => invoke<TeamState>("team_say", { project, text, files }),
+  /** 붙여넣은 이미지를 파일로 저장하고 그 경로를 받는다 (보낼 때 files에 넣는다) */
+  teamSavePaste: (project: string, name: string, data: number[]) => invoke<string>("team_save_paste", { project, name, data }),
   teamStop: (project: string) => invoke<TeamState>("team_stop", { project }),
   /** 리더가 붙이려는 외부 도구를 허용하거나 거절한다 (토큰 값은 먼저 secretSave로 저장) */
   teamSetupAnswer: (project: string, allow: boolean) => invoke<TeamState>("team_setup_answer", { project, allow }),
@@ -440,7 +443,7 @@ export const api = {
   memorySave: (project: string, notes: string) => invoke<void>("memory_save", { project, notes }),
   memoryClearCache: (project: string) => invoke<void>("memory_clear_cache", { project }),
   /** 멈춘 팀을 같은 팀원·대화·작업본으로 이어서 돌린다. note는 리더에게 함께 전할 말 */
-  teamResume: (project: string, note: string | null) => invoke<TeamState>("team_resume", { project, note }),
+  teamResume: (project: string, note: string | null, files: string[]) => invoke<TeamState>("team_resume", { project, note, files }),
 
   runState: (project: string) => invoke<RunState>("run_state", { project }),
   runPlans: (project: string) => invoke<PlanInfo[]>("run_plans", { project }),

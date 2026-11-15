@@ -64,9 +64,11 @@
           <div id="team-goal-panel" class="panel roomy">
             <label for="team-goal" class="big-label">무엇을 할까요?</label>
             <textarea id="team-goal" class="goal-input" rows="3" placeholder="만들 것을 한 번에 적어 주세요. 예: 레이어·브러시·자동 저장이 되는 Windows 드로잉 프로그램을 만들어줘. 액정·판 타블렛 압력을 지원해야 해"></textarea>
+            <div id="team-goal-files" class="file-chips" hidden></div>
             <div class="goal-foot">
               <span id="team-context" class="muted small"></span>
               <div class="goal-go">
+                <button id="team-goal-attach" type="button" title="이미지·파일 붙이기 (붙여넣기와 끌어다 놓기도 됩니다)">파일 붙이기</button>
                 <span class="muted small kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
                 <button id="team-start" type="button" class="primary">팀에게 맡기기</button>
               </div>
@@ -88,7 +90,12 @@
               </div>
               <div id="team-timeline" class="timeline" aria-live="polite"></div>
               <form id="team-say-form" class="say-bar">
-                <input id="team-say" type="text" autocomplete="off" placeholder="팀에 한마디 (리더가 다음 차례에 받습니다)" />
+                <div class="say-main">
+                  <div id="team-files" class="file-chips" hidden></div>
+                  <!-- Enter로 보내고 Shift+Enter로 줄을 바꾼다. 이미지는 붙여넣기(Ctrl+V)나 끌어다 놓기로도 붙는다 -->
+                  <textarea id="team-say" rows="1" autocomplete="off" placeholder="팀에 한마디 (리더가 다음 차례에 받습니다)"></textarea>
+                </div>
+                <button id="team-attach" type="button" title="이미지·파일 붙이기 (붙여넣기와 끌어다 놓기도 됩니다)">파일</button>
                 <button type="submit" class="primary">보내기</button>
               </form>
             </div>

@@ -379,6 +379,51 @@ async fn merge_into_staging(d: &TeamDriver, tid: &TaskId, path: &str, status: &s
     Ok(true)
 }
 
+// ---- 사람이 붙인 파일 ----
+// 사람이 말에 붙인 이미지·파일은 앱 데이터에 사본을 두었다가, 리더 턴을 시작할 때 팀 공유 볼륨의
+// /team/inbox에 넣는다. 공유 볼륨이라 리더가 팀원에게 경로만 알려 주면 누구나 열 수 있다.
+
+/// 컨테이너 안에서 첨부 파일이 놓이는 폴더
+pub const INBOX_DIR: &str = "/team/inbox";
+
+/// 아직 넣지 않은 첨부 파일을 /team/inbox에 넣는다. 실패하면 다음 턴에 다시 넣도록 되돌려 둔다.
+async fn upload_attachments(h: &TeamHandle, d: &TeamDriver, tid: &TaskId) {
+    let files: Vec<PathBuf> = h.pending_files.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+    if files.is_empty() {
+        return;
+    }
+    let sent = async {
+        let mut b = tar::Builder::new(Vec::new());
+        let header = |dir: bool, size: u64| {
+            let mut hd = tar::Header::new_gnu();
+            hd.set_uid(crate::docker::spec::AGENT_UID as u64);
+            hd.set_gid(crate::docker::spec::AGENT_GID as u64);
+            hd.set_mode(if dir { 0o755 } else { 0o644 });
+            hd.set_entry_type(if dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+            hd.set_size(size);
+            hd
+        };
+        let io = |e: std::io::Error| RunError::Invalid(format!("첨부 파일을 묶지 못했습니다: {e}"));
+        b.append_data(&mut header(true, 0), "inbox/", std::io::empty()).map_err(io)?;
+        for f in &files {
+            let Some(name) = f.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            let data = std::fs::read(f).map_err(io)?;
+            b.append_data(&mut header(false, data.len() as u64), format!("inbox/{name}"), &data[..]).map_err(io)?;
+        }
+        d.docker.upload_tar(tid, TEAM_DIR, b.into_inner().map_err(io)?).await?;
+        Ok::<(), RunError>(())
+    }
+    .await;
+    if let Err(e) = sent {
+        notify(h, d, |s| {
+            s.push(SYSTEM, None, MsgKind::System, format!("첨부 파일을 팀에 전하지 못했습니다. 다음 턴에 다시 시도합니다: {e}"));
+        });
+        if let Ok(mut f) = h.pending_files.lock() {
+            f.extend(files);
+        }
+    }
+}
+
 // ---- 팀이 스스로 갖추는 스킬과 외부 도구 ----
 // 사람이 설정 화면에서 넣는 것이 아니라, 리더와 팀원이 응답의 JSON으로 정하면 앱이 설정 파일에 대신 적는다
 // (에이전트는 .orchestration을 직접 고칠 수 없다). 사람에게는 사람만 줄 수 있는 것만 묻는다: 토큰 값과 그 토큰을 넘겨도 되는지.
@@ -915,6 +960,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 engine::project_tar(&d.staging)?
             };
             sync_workspace(&d, &leader_tid, tar).await?;
+            upload_attachments(&h, &d, &leader_tid).await;
             let log = d.log.clone();
             let hh = h.clone();
             let mut emit = move |e: RunEvent| {
@@ -927,10 +973,15 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             r
         }
         .await;
-        let leader_used = leader_result.as_ref().map(|r| r.usage).unwrap_or_default();
+        let mut leader_used = leader_result.as_ref().map(|r| r.usage).unwrap_or_default();
+        let same_session = leader_session.is_some() && leader_result.as_ref().is_ok_and(|r| r.session_id == leader_session);
         notify(&h, &d, |s| {
             s.leader_working = false;
             s.leader_started = None;
+            if !leader_used.is_empty() {
+                // 비용은 세션 누적값으로 오므로 지난번 값을 빼서 이 턴의 비용을 구한다
+                leader_used.cost_usd = crate::team::turn_cost(&mut s.leader_cost_seen, same_session, leader_used.cost_usd);
+            }
             s.leader_usage.add(&leader_used);
         });
         let leader_out = match leader_result {
@@ -1222,6 +1273,7 @@ fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, seat: &str, task: &str, 
                 container: member_container(&d.project_dir, index),
                 usage: Default::default(),
                 turn_started: None,
+                cost_seen: Some(0.0),
             });
             s.push(SYSTEM, None, MsgKind::System, format!("{name}({})이(가) 팀에 들어왔습니다", protocol::seat_label(r)));
         }
@@ -1287,12 +1339,20 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
     };
     let mut deliveries: Vec<(String, String)> = vec![];
     notify(h, d, |s| {
+        // Claude가 알려 주는 비용은 세션 누적값이라, 이 턴의 비용은 지난번 값을 빼서 구한다
+        let mut used = out.usage;
+        if let Some(me) = s.member_mut(&out.name) {
+            if !used.is_empty() {
+                let same = me.session.is_some() && me.session == out.session;
+                used.cost_usd = super::turn_cost(&mut me.cost_seen, same, used.cost_usd);
+            }
+        }
         let id = s.push(&out.name, Some(LEADER), MsgKind::Report, report.clone());
         if let Some(msg) = s.messages.iter_mut().find(|m| m.id == id) {
             msg.files = out.merged.clone();
             msg.actions = out.tools.clone();
             msg.outcome = Some(outcome.to_string());
-            msg.usage = (!out.usage.is_empty()).then_some(out.usage);
+            msg.usage = (!used.is_empty()).then_some(used);
         }
         if let Some(e) = &out.error {
             s.push(SYSTEM, None, MsgKind::System, format!("{}: {e}", out.name));
@@ -1327,7 +1387,7 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
                 _ => MemberStatus::Idle,
             };
             me.session = out.session.clone();
-            me.usage.add(&out.usage);
+            me.usage.add(&used);
             me.turn_started = None;
         }
         // 팀원끼리의 메시지는 받는 사람의 다음 턴에 전하고, 리더도 함께 본다

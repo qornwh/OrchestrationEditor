@@ -76,12 +76,22 @@ pub fn project_open(state: State<'_, AppState>, path: String) -> CmdResult<Proje
     let dir = project_dir(&path)?;
     state.credentials.ensure_outside(&dir)?;
     remember(&state, &dir)?;
-    match project::load(&dir)? {
-        Some((settings, raw)) => Ok(view(&dir, true, settings, raw)),
+    project_view(&state, &dir)
+}
+
+/// 프로젝트 화면에 보일 내용만 읽는다 (열린 탭 목록과 마지막 프로젝트는 바꾸지 않는다).
+/// 모바일 접속은 이것만 쓴다. 폰에서 프로젝트를 바꿔 봐도 PC의 "마지막으로 보던 프로젝트"가 바뀌지 않게.
+pub(crate) fn project_view(state: &AppState, dir: &Path) -> CmdResult<ProjectView> {
+    if !dir.is_dir() {
+        return Err(SettingsError::Invalid(format!("폴더를 찾을 수 없습니다: {}", dir.display())).into());
+    }
+    state.credentials.ensure_outside(dir)?;
+    match project::load(dir)? {
+        Some((settings, raw)) => Ok(view(dir, true, settings, raw)),
         None => {
-            let d = detect::detect(&dir);
+            let d = detect::detect(dir);
             let raw = d.settings.render()?;
-            let mut v = view(&dir, false, d.settings, raw);
+            let mut v = view(dir, false, d.settings, raw);
             v.notes = d.notes;
             v.stack = d.stack;
             v.empty = d.empty;

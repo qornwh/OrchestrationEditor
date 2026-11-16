@@ -10,6 +10,8 @@ import { refreshEngine } from "./engine";
 import { runPreflight, initPreflight } from "./preflight";
 import { initProject, openProject, renderTabs } from "./project";
 import { onShow, show, state, type ViewName } from "./state";
+import { initRemote, renderRemote } from "./remote";
+import { isRemote, remoteLogin } from "./transport";
 import { initWizard, openWizard } from "./wizard";
 
 function initNav() {
@@ -20,7 +22,10 @@ function initNav() {
     if (view === "preflight") void runPreflight();
     if (view === "knowledge") void renderKnowledge();
     if (view === "run") void renderTeam();
-    if (view === "app") void renderAppSettings();
+    if (view === "app") {
+      void renderAppSettings();
+      void renderRemote();
+    }
     if (view === "containers") {
       void refreshTasks();
       void renderEnvironment();
@@ -30,6 +35,16 @@ function initNav() {
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
+  // 모바일 접속(폰 브라우저): 등록된 기기인지 먼저 확인한다. 아니면 안내만 보여 주고 멈춘다
+  if (isRemote) {
+    document.body.classList.add("remote");
+    const problem = await remoteLogin();
+    if (problem) {
+      $("remote-gate-text").textContent = problem;
+      $("remote-gate").hidden = false;
+      return;
+    }
+  }
   initNav();
   initPreflight();
   initContainers();
@@ -37,6 +52,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   initKnowledge();
   initTeam();
   initAppSettings();
+  if (!isRemote) initRemote();
   initWizard();
   // 앱을 열면 실행 탭(목표 입력)부터 보여준다
   show("run");
@@ -46,7 +62,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   await initProject();
   renderTabs();
   const last = state.app.last_project ?? state.app.recent_projects[state.app.recent_projects.length - 1];
-  if (!state.app.setup_done) {
+  if (!state.app.setup_done && !isRemote) {
     openWizard();
   } else if (last) {
     await openProject(last);

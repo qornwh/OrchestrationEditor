@@ -54,11 +54,14 @@ pub struct Policy {
     /// 리뷰 담당의 최종 확인을 통과하면 사람이 누르지 않아도 결과를 프로젝트에 반영한다.
     /// 실행 중에 사람이 직접 고친 파일은 덮어쓰지 않고 남겨 둔다
     pub auto_apply: bool,
+    /// 자동으로 반영한 뒤, 리더가 적은 빌드·테스트 명령을 이 PC의 프로젝트 폴더에서 바로 돌려 결과를 확인한다.
+    /// 꺼 두면 결과 화면의 버튼을 눌렀을 때만 돌린다 (명령은 팀이 적은 것이므로 PC에서 실행하는 것은 사람이 정한다)
+    pub pc_check: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { protected: vec![ALWAYS_PROTECTED.into(), ".git/**".into()], merge: MergeMode::Branch, auto_apply: false }
+        Self { protected: vec![ALWAYS_PROTECTED.into(), ".git/**".into()], merge: MergeMode::Branch, auto_apply: false, pc_check: false }
     }
 }
 

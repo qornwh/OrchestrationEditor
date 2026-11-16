@@ -62,6 +62,7 @@
 
           <!-- 1. 목표 -->
           <div id="team-goal-panel" class="panel roomy">
+            <p class="remote-only muted">지금 돌고 있는 팀이 없습니다. 새 목표는 PC에서 맡겨 주세요.</p>
             <label for="team-goal" class="big-label">무엇을 할까요?</label>
             <textarea id="team-goal" class="goal-input" rows="3" placeholder="만들 것을 한 번에 적어 주세요. 예: 레이어·브러시·자동 저장이 되는 Windows 드로잉 프로그램을 만들어줘. 액정·판 타블렛 압력을 지원해야 해"></textarea>
             <div id="team-goal-files" class="file-chips" hidden></div>
@@ -254,6 +255,9 @@
         <!-- 앱 설정 -->
         <section data-view="app" aria-labelledby="app-title" hidden>
           <div class="view-head"><h1 id="app-title">앱 설정</h1></div>
+          <!-- 넓은 창에서는 두 단: 왼쪽은 앱 동작, 오른쪽은 토큰. 좁으면 한 단으로 쌓인다 -->
+          <div class="app-cols">
+          <div class="app-col">
           <div class="panel">
             <h2>실행 기본값</h2>
             <p class="hint">새 실행을 만들 때 미리 채워지는 값입니다. 실행할 때마다 바꿀 수 있습니다.</p>
@@ -289,6 +293,24 @@
             </div>
             <p id="snap-msg" class="msg" role="status"></p>
           </div>
+          <!-- 모바일 접속: 폰 브라우저로 팀을 본다 (기획서 21장). 스위치 하나와 QR 코드만 둔다 -->
+          <div class="panel">
+            <div class="panel-head">
+              <h2>모바일 접속</h2>
+              <div class="head-actions">
+                <span id="remote-msg" class="msg" role="status"></span>
+                <span id="remote-pill" class="pill pill-muted">꺼짐</span>
+                <button id="remote-toggle" type="button" class="primary">켜기</button>
+              </div>
+            </div>
+            <p class="hint">자리를 비운 동안 폰 브라우저로 팀 대화와 진행 상황을 보고, 리더의 질문에 답하거나 중지·이어서 하기를 누를 수 있습니다. 새 목표, 결과 반영, 토큰 입력과 설정은 PC에서만 합니다. 주소는 Tailscale로 만들어 내 기기에서만 열리고, QR 코드로 등록한 폰만 볼 수 있습니다. PC와 이 앱이 켜져 있어야 합니다.</p>
+            <div id="remote-info" class="remote-info"></div>
+            <div id="remote-devices" class="remote-devices"></div>
+            <div class="savebar"><button id="remote-pair-start" type="button" hidden>폰 등록용 QR 코드 만들기</button></div>
+            <div id="remote-pair" class="remote-pair" hidden></div>
+          </div>
+          </div>
+          <div class="app-col">
           <div class="panel">
             <div class="panel-head">
               <h2>공급자 토큰</h2>
@@ -304,8 +326,18 @@
             <p class="hint">팀이 외부 도구(MCP)를 붙이면서 물어본 토큰이 여기에 저장됩니다. 직접 넣지 않아도 되고, 바꾸거나 지울 때만 씁니다. 공급자 토큰과 같은 폴더에 저장되고, 실행할 때만 컨테이너 메모리에 들어갑니다.</p>
             <div id="secret-rows" class="cred-rows"></div>
           </div>
+          </div>
+          </div>
         </section>
       </main>
+    </div>
+
+    <!-- 모바일 접속: 등록되지 않은 폰에 보이는 안내 -->
+    <div id="remote-gate" class="wizard" hidden role="alert">
+      <div class="wizard-card">
+        <h1>OrchestrationEditor</h1>
+        <p id="remote-gate-text"></p>
+      </div>
     </div>
 
     <!-- 첫 실행 마법사 -->

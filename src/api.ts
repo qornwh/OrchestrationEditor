@@ -1,5 +1,6 @@
 // Rust 명령(src-tauri/src/commands.rs, settings_commands.rs)과 1:1로 맞춘 호출 함수와 타입.
-import { invoke } from "@tauri-apps/api/core";
+// invoke는 통신 계층을 거친다: 앱 창이면 Tauri, 폰 브라우저면 내장 서버 (transport.ts)
+import { call as invoke, isRemote, upload } from "./transport";
 
 export type Provider = "claude" | "codex" | "gemini" | "grok";
 
@@ -133,7 +134,7 @@ export interface ProjectMemory {
 export interface ProjectSettings {
   project: { name: string };
   environment: { image: string; network: string[]; memory: string; cpus: number };
-  policy: { protected: string[]; merge: "branch" | "patch"; auto_apply: boolean };
+  policy: { protected: string[]; merge: "branch" | "patch"; auto_apply: boolean; pc_check: boolean };
   team: TeamSeats;
   /** 비어 있으면 Rust가 생략해서 보낸다 */
   meta?: { unconfirmed: string[] };
@@ -291,6 +292,25 @@ export interface ChatMessage {
   usage?: Usage | null;
 }
 
+/** 리더가 끝낼 때 반드시 적는 빌드 정보 (사람 PC의 프로젝트 폴더에서 실행할 명령) */
+export interface BuildInfo {
+  command: string;
+  test: string;
+  /** 빌드 결과물 경로 (프로젝트 폴더 기준) */
+  output: string;
+}
+
+/** 사람 PC에서 빌드·테스트를 돌려 본 결과 */
+export interface PcCheck {
+  running: boolean;
+  build_ok: boolean | null;
+  test_ok: boolean | null;
+  output_exists: boolean | null;
+  /** 실패한 단계 출력의 끝부분 */
+  tail: string;
+  at: number | null;
+}
+
 /** 리더가 토큰이 필요한 외부 도구를 붙이려 할 때 사람에게 묻는 것 */
 export interface PendingSetup {
   servers: { name: string; summary: string; why: string; secrets: string[] }[];
@@ -322,6 +342,10 @@ export interface TeamState {
   leader_started?: number | null;
   /** 사람의 허용을 기다리는 외부 도구 연결 */
   pending_setup?: PendingSetup | null;
+  /** 팀이 적은 빌드 방법과 결과물 경로 */
+  build?: BuildInfo | null;
+  /** 사람 PC에서 확인한 결과 */
+  pc_check?: PcCheck | null;
 }
 
 /** 지난 실행 목록의 한 줄 */
@@ -386,7 +410,36 @@ export interface ImportReport {
   failed: [string, string][];
 }
 
+/** 모바일 접속 상태 (앱 설정 화면) */
+export interface RemoteStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  error: string | null;
+  local_url: string;
+  tailscale_installed: boolean;
+  /** 폰에서 여는 주소 (Tailscale이 켜져 있을 때) */
+  tailscale_url: string | null;
+  tailscale_note: string | null;
+  devices: { id: string; name: string; added: number }[];
+}
+
+/** 폰을 등록할 일회용 QR 코드 */
+export interface RemotePair {
+  url: string;
+  qr_svg: string;
+  expires: number;
+  /** 폰에서 열 수 있는 주소인지 (false면 이 PC 전용) */
+  reachable: boolean;
+}
+
 export const api = {
+  remoteStatus: () => invoke<RemoteStatus>("remote_status"),
+  remoteSetEnabled: (enabled: boolean) => invoke<RemoteStatus>("remote_set_enabled", { enabled }),
+  remotePairStart: () => invoke<RemotePair>("remote_pair_start"),
+  remoteDeviceRemove: (id: string) => invoke<RemoteStatus>("remote_device_remove", { id }),
+
+
   dockerStatus: () => invoke<EngineStatus>("docker_status"),
   listTasks: () => invoke<TaskContainerInfo[]>("docker_list_tasks"),
   createTask: (taskId: string, image: string) =>
@@ -427,8 +480,15 @@ export const api = {
   teamStart: (project: string, goal: string, files: string[]) => invoke<TeamState>("team_start", { project, goal, files }),
   teamSay: (project: string, text: string, files: string[]) => invoke<TeamState>("team_say", { project, text, files }),
   /** 붙여넣은 이미지를 파일로 저장하고 그 경로를 받는다 (보낼 때 files에 넣는다) */
-  teamSavePaste: (project: string, name: string, data: number[]) => invoke<string>("team_save_paste", { project, name, data }),
+  teamSavePaste: async (project: string, name: string, file: Blob) =>
+    isRemote
+      ? upload<string>("/api/upload", { project, name }, file)
+      : invoke<string>("team_save_paste", { project, name, data: Array.from(new Uint8Array(await file.arrayBuffer())) }),
   teamStop: (project: string) => invoke<TeamState>("team_stop", { project }),
+  /** 이 PC의 프로젝트 폴더에서 팀이 적은 빌드·테스트 명령을 돌린다 (결과는 team-state의 pc_check) */
+  teamPcCheck: (project: string) => invoke<TeamState>("team_pc_check", { project }),
+  /** 붙인 이미지의 미리보기용 내용 */
+  teamPreview: (path: string) => invoke<ArrayBuffer>("team_preview", { path }),
   /** 리더가 붙이려는 외부 도구를 허용하거나 거절한다 (토큰 값은 먼저 secretSave로 저장) */
   teamSetupAnswer: (project: string, allow: boolean) => invoke<TeamState>("team_setup_answer", { project, allow }),
   teamLogs: (project: string, who: string) => invoke<RunEvent[]>("team_logs", { project, who }),

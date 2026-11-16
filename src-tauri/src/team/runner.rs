@@ -186,6 +186,8 @@ async fn ensure_container(d: &TeamDriver, tid: &TaskId, settings: &ProjectSettin
         };
         d.docker.create_task(&spec).await?;
     }
+    // 팀 공유 폴더를 팀원이 쓸 수 있게 연다 (예전 버전이 만든 컨테이너는 닫힌 채였다)
+    d.docker.open_team_dir(tid).await?;
     // 지식 문서와 스킬은 턴마다 다시 넣는다: 팀이 실행 중에 만든 스킬과 새로 붙인 도구 안내가 다음 턴부터 보이게
     let store = Store::new(&d.project_dir, &d.data_dir);
     engine::upload_home(&d.docker, tid, &agent_home_files(&store, role)).await
@@ -1067,8 +1069,24 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             continue;
         }
 
+        // 리더가 적은 빌드 정보를 기억한다 (결과 화면에 빌드 방법과 결과물 경로를 항상 보여 준다)
+        if let Some(b) = decision.build.clone() {
+            notify(&h, &d, |s| s.build = Some(clean_build(b)));
+        }
+
         // 3. 끝났다고 하면 리뷰 담당이 직접 확인한다
         if decision.finish {
+            // 기본 규칙: 빌드 방법 문서와 빌드 정보가 없으면 끝낼 수 없다
+            if let Some(missing) = finish_blockers(&h, &d) {
+                notify(&h, &d, |s| {
+                    s.push(SYSTEM, Some(LEADER), MsgKind::System, format!("아직 끝낼 수 없습니다: {missing}"));
+                });
+                if wrap_up {
+                    return finish_with(&h, &d, Some(format!("끝내는 데 필요한 것이 빠져 멈췄습니다: {missing}. '이어서 하기'로 채우게 하세요")), None);
+                }
+                leader_inbox.push(format!("{SYSTEM}: finish를 받아들이지 않았습니다. {missing}. 갖춘 뒤 다시 finish 하세요."));
+                continue;
+            }
             // 리뷰 자리는 항상 있다. 이미 투입된 읽기 전용 팀원이 있으면 그 팀원이 이어서 확인한다
             let name = h
                 .snapshot()
@@ -1098,6 +1116,10 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 finish_with(&h, &d, None, None);
                 if settings.policy.auto_apply {
                     apply_after_pass(&h, &d, &settings.policy.protected).await;
+                    // 전부 반영됐으면 사람 PC에서 빌드·테스트까지 돌려 결과를 보여 준다 (설정으로 켠 경우)
+                    if settings.policy.pc_check && h.snapshot().phase == TeamPhase::Applied {
+                        pc_check(&h, &d).await;
+                    }
                 }
                 return;
             }
@@ -1195,6 +1217,152 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         None
     };
     finish_with(&h, &d, note, None);
+}
+
+// ---- 기본 규칙 강제와 사람 PC 확인 ----
+
+/// 빌드 문서 파일 이름 (프로젝트 루트)
+pub const BUILD_DOC: &str = "BUILD.md";
+/// PC 확인 기록이 쌓이는 이름 (실행 화면의 카드와 기록)
+pub const PC_LABEL: &str = "PC 확인";
+/// 빌드·테스트 한 단계의 시간 제한(분)
+const PC_STEP_MINUTES: u64 = 30;
+
+/// 리더가 적은 빌드 정보를 다듬는다 (앞뒤 공백, 경로 구분자)
+fn clean_build(b: super::BuildInfo) -> super::BuildInfo {
+    super::BuildInfo { command: b.command.trim().to_string(), test: b.test.trim().to_string(), output: b.output.trim().replace('\\', "/").trim_start_matches("./").to_string() }
+}
+
+/// 리더가 끝내려 할 때 빠진 것이 있으면 그 설명을 돌려준다.
+fn finish_blockers(h: &TeamHandle, d: &TeamDriver) -> Option<String> {
+    let mut missing = Vec::new();
+    if !d.staging.join(BUILD_DOC).is_file() {
+        missing.push(format!("프로젝트 루트에 {BUILD_DOC}가 없습니다 (사람 PC에서 따라 할 빌드·테스트·실행 방법과 결과물 경로)"));
+    }
+    match h.snapshot().build {
+        None => missing.push("응답 JSON에 build(사람 PC에서 실행할 command, test, output)가 없습니다".to_string()),
+        Some(b) => {
+            if b.command.contains('\n') || b.test.contains('\n') {
+                missing.push("build의 command와 test는 한 줄이어야 합니다".to_string());
+            }
+            if !b.command.is_empty() && b.output.is_empty() {
+                missing.push("build.output(빌드 결과물 경로)이 비어 있습니다".to_string());
+            }
+            if !b.output.is_empty() && crate::run::host_path(&d.project_dir, &b.output).is_err() {
+                missing.push(format!("build.output은 프로젝트 폴더 기준 경로여야 합니다: {}", b.output));
+            }
+        }
+    }
+    (!missing.is_empty()).then(|| missing.join(" / "))
+}
+
+/// 사람 PC의 프로젝트 폴더에서 명령 하나를 돌린다. 출력은 한 줄씩 기록에 남기고 (성공 여부, 출력 끝부분)을 돌려준다.
+async fn pc_step(h: &TeamHandle, d: &TeamDriver, what: &str, command: &str) -> (bool, String) {
+    use tokio::io::AsyncBufReadExt;
+    let emit = |kind: &'static str, text: String| {
+        let e = RunEvent { task: PC_LABEL.to_string(), kind, text };
+        h.push_log(&e);
+        (d.log)(e);
+    };
+    emit("tool", format!("$ {command}"));
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        cmd = tokio::process::Command::new("cmd");
+        // 콘솔 창을 띄우지 않고, 오류 출력도 함께 받는다
+        // 괄호로 묶어야 `a && b`처럼 이어진 명령 전체의 오류 출력이 함께 잡힌다 (끝에만 붙이면 마지막 명령 것만 잡힌다)
+        cmd.raw_arg(format!("/S /C \"({command}) 2>&1\"")).creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(format!("( {command} ) 2>&1"));
+    }
+    cmd.current_dir(&d.project_dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("{what} 명령을 시작하지 못했습니다: {e}");
+            emit("error", msg.clone());
+            return (false, msg);
+        }
+    };
+    let mut tail: std::collections::VecDeque<String> = Default::default();
+    let run = async {
+        if let Some(out) = child.stdout.take() {
+            let mut reader = tokio::io::BufReader::new(out);
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).await.is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                buf.clear();
+                if !line.is_empty() {
+                    emit("text", line.clone());
+                    tail.push_back(line);
+                    if tail.len() > 40 {
+                        tail.pop_front();
+                    }
+                }
+            }
+        }
+        child.wait().await.map(|s| s.success()).unwrap_or(false)
+    };
+    let ok = match tokio::time::timeout(std::time::Duration::from_secs(PC_STEP_MINUTES * 60), run).await {
+        Ok(ok) => ok,
+        Err(_) => {
+            emit("error", format!("{what}이(가) {PC_STEP_MINUTES}분 안에 끝나지 않아 멈췄습니다"));
+            false
+        }
+    };
+    emit(if ok { "info" } else { "error" }, format!("{what} {}", if ok { "성공" } else { "실패" }));
+    (ok, tail.into_iter().collect::<Vec<_>>().join("\n"))
+}
+
+/// 사람 PC에서 빌드와 테스트를 돌리고 결과물이 실제로 생겼는지 확인한다. 결과는 팀 상태(pc_check)에 남는다.
+/// 팀은 컨테이너에서만 확인할 수 있으므로, "실제 PC에서 되는가"는 이 단계가 답한다.
+pub async fn pc_check(h: &TeamHandle, d: &TeamDriver) {
+    let Some(build) = h.snapshot().build else { return };
+    notify(h, d, |s| s.pc_check = Some(super::PcCheck { running: true, ..Default::default() }));
+    let mut result = super::PcCheck { at: Some(crate::run::session::now()), ..Default::default() };
+    if !build.command.is_empty() {
+        let (ok, tail) = pc_step(h, d, "빌드", &build.command).await;
+        result.build_ok = Some(ok);
+        if !ok {
+            result.tail = tail;
+        }
+    }
+    // 빌드가 실패했으면 테스트는 돌리지 않는다
+    if result.build_ok != Some(false) && !build.test.is_empty() {
+        let (ok, tail) = pc_step(h, d, "테스트", &build.test).await;
+        result.test_ok = Some(ok);
+        if !ok {
+            result.tail = tail;
+        }
+    }
+    if !build.output.is_empty() && result.build_ok != Some(false) {
+        result.output_exists = Some(crate::run::host_path(&d.project_dir, &build.output).is_ok_and(|p| p.exists()));
+    }
+    let summary = pc_summary(&build, &result);
+    notify(h, d, |s| {
+        s.push(SYSTEM, None, MsgKind::System, summary.clone());
+        s.pc_check = Some(result.clone());
+    });
+}
+
+/// PC 확인 결과를 한 문단으로 (대화 기록과, 이어서 할 때 리더에게 전하는 말에 쓴다)
+pub fn pc_summary(build: &super::BuildInfo, r: &super::PcCheck) -> String {
+    let word = |v: Option<bool>| match v {
+        Some(true) => "성공",
+        Some(false) => "실패",
+        None => "돌리지 않음",
+    };
+    let mut t = format!("사람 PC에서 확인한 결과 — 빌드({}): {} · 테스트({}): {}", build.command, word(r.build_ok), build.test, word(r.test_ok));
+    if let Some(exists) = r.output_exists {
+        t.push_str(&format!(" · 결과물 {}: {}", build.output, if exists { "있음" } else { "없음" }));
+    }
+    if !r.tail.is_empty() {
+        t.push_str(&format!("\n실패한 단계 출력의 끝부분:\n{}", truncate(&r.tail, 3000)));
+    }
+    t
 }
 
 /// 최종 확인을 통과한 뒤의 자동 반영 (프로젝트 설정 policy.auto_apply).
@@ -1528,6 +1696,83 @@ mod tests {
         let files = agent_home_files(&store, "worker");
         let skill = files.iter().find(|(p, _)| p == ".claude/skills/add-sample/SKILL.md").expect("스킬 파일");
         assert!(skill.1.contains("2. 새 절차") && skill.1.contains("샘플을 추가할 때"));
+    }
+
+    fn test_driver(data: &Path, proj: &Path) -> TeamDriver {
+        TeamDriver {
+            project_dir: proj.to_path_buf(),
+            data_dir: data.to_path_buf(),
+            staging: staging_dir(data, proj),
+            credentials: CredentialStore::open(data.join("credentials")).unwrap(),
+            docker: DockerManager::connect(Default::default()).unwrap(),
+            goal: String::new(),
+            max_rounds: 1,
+            max_parallel: 1,
+            member_minutes: 5,
+            notify: Arc::new(|_| {}),
+            log: Arc::new(|_| {}),
+        }
+    }
+
+    /// 이 PC에서 실제로 명령을 돌린다 (가짜가 아니라 진짜 프로세스): 성공, 결과물 확인, 실패와 출력 끝부분.
+    #[tokio::test]
+    async fn pc_check_really_runs_commands_in_the_project_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, proj) = (tmp.path().join("data"), tmp.path().join("my proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let d = test_driver(&data, &proj);
+        let h = TeamHandle::new();
+        // 빌드: 프로젝트 폴더에 결과물을 만든다 (따옴표와 && 가 든 명령). 테스트: 그 결과물을 읽는다
+        let (build, test) = if cfg!(windows) { ("mkdir out && echo \"built ok\" > out\\app.txt", "type out\\app.txt") } else { ("mkdir out && echo \"built ok\" > out/app.txt", "cat out/app.txt") };
+        h.update(|s| s.build = Some(super::super::BuildInfo { command: build.into(), test: test.into(), output: "out/app.txt".into() }));
+        pc_check(&h, &d).await;
+        let s = h.snapshot();
+        let pc = s.pc_check.clone().unwrap();
+        assert_eq!((pc.running, pc.build_ok, pc.test_ok, pc.output_exists), (false, Some(true), Some(true), Some(true)), "{pc:?} {:?}", h.logs_of(PC_LABEL));
+        assert!(proj.join("out/app.txt").is_file(), "명령은 프로젝트 폴더에서 돌아야 한다");
+        assert!(h.logs_of(PC_LABEL).iter().any(|e| e.text.contains("built ok")), "테스트 출력이 기록에 남는다");
+        assert!(s.messages.last().unwrap().text.contains("결과물 out/app.txt: 있음"));
+
+        // 실패하는 빌드: 테스트는 돌리지 않고, 출력 끝부분을 남긴다
+        let fail = if cfg!(windows) { "echo boom 1>&2 && exit /b 3" } else { "echo boom 1>&2; exit 3" };
+        h.update(|s| s.build = Some(super::super::BuildInfo { command: fail.into(), test: test.into(), output: "out/none.exe".into() }));
+        pc_check(&h, &d).await;
+        let pc = h.snapshot().pc_check.unwrap();
+        assert_eq!((pc.build_ok, pc.test_ok, pc.output_exists), (Some(false), None, None));
+        assert!(pc.tail.contains("boom") && !pc.passed(), "{pc:?}");
+    }
+
+    #[test]
+    fn finish_is_blocked_until_build_doc_and_build_info_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, proj) = (tmp.path().join("data"), tmp.path().join("proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let d = test_driver(&data, &proj);
+        std::fs::create_dir_all(&d.staging).unwrap();
+        let h = TeamHandle::new();
+        let missing = finish_blockers(&h, &d).unwrap();
+        assert!(missing.contains("BUILD.md") && missing.contains("build("), "{missing}");
+        std::fs::write(d.staging.join(BUILD_DOC), "# 빌드").unwrap();
+        h.update(|s| s.build = Some(super::super::BuildInfo { command: "cargo build".into(), test: String::new(), output: String::new() }));
+        assert!(finish_blockers(&h, &d).unwrap().contains("build.output"));
+        h.update(|s| s.build.as_mut().unwrap().output = "../outside.exe".into());
+        assert!(finish_blockers(&h, &d).unwrap().contains("프로젝트 폴더 기준"));
+        h.update(|s| s.build.as_mut().unwrap().output = "target/release/app.exe".into());
+        assert_eq!(finish_blockers(&h, &d), None);
+        // 빌드할 것이 없는 프로젝트(문서만 등)는 명령을 비워도 된다
+        h.update(|s| s.build = Some(Default::default()));
+        assert_eq!(finish_blockers(&h, &d), None);
+    }
+
+    #[test]
+    fn pc_summary_reads_plainly() {
+        let b = clean_build(super::super::BuildInfo { command: " cargo build --release ".into(), test: "cargo test".into(), output: ".\\target\\release\\app.exe".into() });
+        assert_eq!((b.command.as_str(), b.output.as_str()), ("cargo build --release", "target/release/app.exe"));
+        let ok = super::super::PcCheck { build_ok: Some(true), test_ok: Some(true), output_exists: Some(true), ..Default::default() };
+        assert!(ok.passed() && pc_summary(&b, &ok).contains("결과물 target/release/app.exe: 있음"));
+        let bad = super::super::PcCheck { build_ok: Some(false), tail: "error[E0425]".into(), ..Default::default() };
+        let text = pc_summary(&b, &bad);
+        assert!(!bad.passed() && text.contains("빌드(cargo build --release): 실패") && text.contains("테스트(cargo test): 돌리지 않음") && text.contains("error[E0425]"));
     }
 
     #[test]

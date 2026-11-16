@@ -26,6 +26,8 @@ pub struct LeaderDecision {
     pub finish: bool,
     /// 팀이 스스로 갖추는 외부 도구와 절차 (앱이 대신 설정 파일에 적는다)
     pub setup: Setup,
+    /// 사람 PC에서 실행할 빌드·테스트 명령과 결과물 경로. finish를 true로 할 때는 반드시 적는다
+    pub build: Option<super::BuildInfo>,
 }
 
 /// 리더가 정한 준비물. 사람이 설정 화면에서 넣지 않아도 팀이 필요할 때 스스로 갖춘다.
@@ -146,6 +148,15 @@ pub struct LeaderTurn<'a> {
     pub notes: &'a str,
 }
 
+/// 사람 PC의 운영체제 이름 (팀은 Linux 컨테이너에서 일하지만 결과물은 사람 PC에서 빌드·실행된다)
+pub fn host_os() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "Linux",
+    }
+}
+
 /// 프로젝트 메모리 규칙 (리더·팀원 공통 앞부분)
 const MEMORY_RULES: &str = "# 프로젝트 메모리 (/team, 팀 전체가 함께 보고 실행이 끝나도 남는다)\n\
      - /team/notes.md: 이 프로젝트에서 팀이 알아낸 사실 모음. 지난 실행에서 적은 것도 남아 있다.\n\
@@ -194,6 +205,11 @@ pub fn leader_prompt(t: &LeaderTurn) -> String {
              - /workspace는 팀의 최신 작업본이다. 필요하면 직접 읽거나 명령을 실행해 확인한다 (고치지는 않는다).\n\
              - 목표를 이뤘다고 판단하면 finish를 true로 한다. 리뷰 담당이 최종 확인한다.\n\
              - ask_user는 사람만 정할 수 있을 때만 쓴다 (되돌리기 어려운 결정, 목표가 서로 모순될 때). 나머지는 스스로 정하고 이유를 say에 적는다.\n\n\
+             # 끝내기 전에 반드시 갖출 것 (없으면 앱이 finish를 받아 주지 않는다)\n\
+             - 프로젝트 루트에 BUILD.md가 있어야 한다: 사람이 자기 PC에서 그대로 따라 할 빌드·테스트·실행 명령과 결과물 경로. 없으면 작업자에게 쓰게 한다.\n\
+             - finish를 true로 할 때 JSON에 build를 적는다: {{\"command\": \"빌드 명령\", \"test\": \"테스트 명령\", \"output\": \"결과물 경로\"}}.\n\
+             \u{20} 이 명령은 컨테이너가 아니라 **사람 PC({os})의 프로젝트 폴더**에서 실행된다. 그 PC에서 통하는 명령을 한 줄로 적는다 (컨테이너 전용 교차 빌드 옵션은 빼고). output은 프로젝트 폴더 기준 경로다. 빌드나 테스트가 없는 프로젝트면 그 값을 비운다.\n\
+             - 사람 PC에서 빌드·테스트한 결과가 새 소식으로 오면 그것이 최종 사실이다. 실패했으면 원인을 고치게 하고 다시 끝낸다.\n\n\
              {memory}\
              - 일을 맡길 때 노트에 이미 있는 것은 다시 조사하지 말고 쓰라고 하고, 여럿이 쓸 산출물은 /team/cache에 한 번만 만들게 한다.\n\
              - 노트 정리는 당신 몫이다. 라운드 사이에 틀리거나 낡은 항목을 고치고 중복을 합친다 (셸로 /team/notes.md를 다시 쓴다. /workspace는 고치지 않는다).\n\n\
@@ -214,6 +230,7 @@ pub fn leader_prompt(t: &LeaderTurn) -> String {
             goal = t.goal,
             par = t.max_parallel,
             memory = MEMORY_RULES,
+            os = host_os(),
         ));
         p.push_str(&notes_block(t.notes));
         p.push('\n');
@@ -374,6 +391,9 @@ mod tests {
         assert!(first.contains("고정 역할") && first.contains("role \"reviewer\"") && first.contains("최대 2명") && first.contains("라운드 1 / 5"));
         assert!(first.contains("/team/cache") && first.contains("- 로더는 crates/dc-loader"), "첫 턴에 메모리 규칙과 노트");
         assert!(first.contains("setup.mcp") && first.contains("${GITHUB_TOKEN}") && first.contains("setup.skills"), "도구·스킬을 스스로 갖추는 규칙");
+        assert!(first.contains("BUILD.md") && first.contains("\"output\"") && first.contains(host_os()), "끝내기 전에 갖출 것");
+        let d = parse_leader("```json\n{\"finish\":true,\"build\":{\"command\":\"cargo build --release\",\"output\":\"target/release/app.exe\"}}\n```").1.unwrap();
+        assert_eq!(d.build.unwrap().output, "target/release/app.exe");
         let next = leader_prompt(&LeaderTurn {
             goal: "CLI",
             roster: &roster,

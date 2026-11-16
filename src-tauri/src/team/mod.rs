@@ -127,6 +127,41 @@ pub struct ChatMessage {
     pub usage: Option<Usage>,
 }
 
+/// 리더가 일을 끝낼 때 반드시 적는 빌드 정보. 사람 PC(프로젝트 폴더)에서 그대로 실행할 명령이다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildInfo {
+    /// 빌드 명령 (빌드할 것이 없는 프로젝트면 빈 값)
+    pub command: String,
+    /// 테스트 명령 (없으면 빈 값)
+    pub test: String,
+    /// 빌드 결과물 경로 (프로젝트 폴더 기준)
+    pub output: String,
+}
+
+/// 사람 PC에서 빌드·테스트를 돌려 본 결과
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PcCheck {
+    pub running: bool,
+    /// 돌리지 않았으면(명령이 없으면) None
+    pub build_ok: Option<bool>,
+    pub test_ok: Option<bool>,
+    /// 결과물 파일이 PC에 실제로 있는지
+    pub output_exists: Option<bool>,
+    /// 실패한 단계 출력의 끝부분
+    pub tail: String,
+    pub at: Option<u64>,
+    /// 이 결과를 리더에게 이미 전했는지
+    pub reported: bool,
+}
+
+impl PcCheck {
+    pub fn passed(&self) -> bool {
+        !self.running && self.build_ok != Some(false) && self.test_ok != Some(false) && self.output_exists != Some(false)
+    }
+}
+
 /// 리더가 토큰이 필요한 외부 도구를 붙이려 할 때 사람에게 묻는 것.
 /// 사람이 할 일은 둘뿐이다: 연결을 허용할지 정하고, 없는 토큰 값을 넣는다.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -184,6 +219,10 @@ pub struct TeamState {
     pub pending_setup: Option<PendingSetup>,
     /// 리더 세션의 마지막 누적 비용 (`Member::cost_seen`과 같은 쓰임)
     pub leader_cost_seen: Option<f64>,
+    /// 리더가 적은 빌드 정보 (결과 화면에 빌드 방법과 결과물 경로를 항상 보여 준다)
+    pub build: Option<BuildInfo>,
+    /// 사람 PC에서 빌드·테스트한 결과
+    pub pc_check: Option<PcCheck>,
 }
 
 impl Default for TeamState {
@@ -211,6 +250,8 @@ impl Default for TeamState {
             leader_started: None,
             pending_setup: None,
             leader_cost_seen: None,
+            build: None,
+            pc_check: None,
         }
     }
 }
@@ -495,6 +536,9 @@ impl TeamHandle {
                 s.preparing = false;
                 s.question = None;
                 s.pending_setup = None;
+                if let Some(pc) = s.pc_check.as_mut() {
+                    pc.running = false;
+                }
                 s.stopped = true;
                 s.ended = Some(crate::run::session::now());
                 for m in &mut s.members {

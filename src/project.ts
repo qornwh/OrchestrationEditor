@@ -61,6 +61,12 @@ const SECTIONS: SectionSpec[] = [
         kind: "check",
         hint: "켜 두면 결과 확인 화면에서 누르지 않아도 바뀐 파일이 프로젝트 폴더에 들어갑니다. 팀이 일하는 동안 직접 고친 파일은 덮어쓰지 않고 남겨 둡니다. 통과하지 못했거나 중간에 멈춘 실행은 자동으로 반영하지 않습니다.",
       },
+      {
+        field: "policy.pc_check",
+        label: "자동으로 반영한 뒤 이 PC에서 빌드·테스트까지 돌려 확인",
+        kind: "check",
+        hint: "팀은 컨테이너 안에서만 확인할 수 있습니다. 켜 두면 반영이 끝난 뒤 팀이 적은 빌드·테스트 명령을 이 PC의 프로젝트 폴더에서 실행해, 결과물이 실제로 만들어지는지까지 확인합니다. 팀이 적은 명령이 이 PC에서 실행되므로, 꺼 두면 결과 화면의 버튼을 눌렀을 때만 돌립니다. 위의 자동 반영이 켜져 있어야 동작합니다.",
+      },
     ],
   },
 ];
@@ -116,7 +122,7 @@ function input(spec: FieldSpec, s: ProjectSettings): HTMLElement {
     const cb = el("input", { id, type: "checkbox", checked: value === true });
     cb.dataset.field = spec.field;
     cb.addEventListener("change", () => setPath(draft!, spec.field, cb.checked));
-    return el("div", { className: "field" }, el("label", { className: "check", htmlFor: id }, cb, spec.label), spec.hint ? el("div", { className: "hint" }, spec.hint) : null);
+    return el("div", { className: "field check-field" }, el("label", { className: "check", htmlFor: id }, cb, el("span", {}, spec.label)), spec.hint ? el("div", { className: "hint" }, spec.hint) : null);
   } else {
     control = el("input", { id, type: "text", value: String(value ?? ""), placeholder: spec.placeholder ?? "", autocomplete: "off" });
     control.addEventListener("input", () => setPath(draft!, spec.field, (control as HTMLInputElement).value));
@@ -252,6 +258,23 @@ function mcpSection(path: string): HTMLElement {
   );
 }
 
+/** 묶음 안의 입력란. 짧은 값(글자·숫자)이 이어지면 한 줄에 나란히 놓는다 */
+function fieldNodes(fields: FieldSpec[], s: ProjectSettings): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  let row: HTMLElement | null = null;
+  for (const f of fields) {
+    const node = input(f, s);
+    if (f.kind === "text" || f.kind === "number") {
+      if (!row) out.push((row = el("div", { className: "field-row" })));
+      row.append(node);
+    } else {
+      row = null;
+      out.push(node);
+    }
+  }
+  return out;
+}
+
 function renderForm() {
   const form = $("project-form");
   if (!draft) {
@@ -259,21 +282,26 @@ function renderForm() {
     return;
   }
   const s = draft;
-  const sections: (HTMLElement | null)[] = [
-    ...SECTIONS.map((sec) =>
-      el(
-        "fieldset",
-        { className: "section" },
-        el("legend", {}, sec.title),
-        sec.desc ? el("p", { className: "section-desc" }, sec.desc) : null,
-        ...sec.fields.map((f) => input(f, s)),
-      ),
+  const [basic, environment, policy] = SECTIONS.map((sec) =>
+    el(
+      "fieldset",
+      { className: "section" },
+      el("legend", {}, sec.title),
+      sec.desc ? el("p", { className: "section-desc" }, sec.desc) : null,
+      ...fieldNodes(sec.fields, s),
     ),
-    seatsSection(s),
-    // 저장된 프로젝트에만: 설정 폴더(.orchestration)가 있어야 파일을 둘 수 있다
-    state.project?.saved ? mcpSection(state.project.path) : null,
-  ];
-  form.replaceChildren(...sections.filter((x): x is HTMLElement => x !== null));
+  );
+  // 넓은 창에서는 두 단으로 나눈다: 왼쪽은 프로젝트와 팀, 오른쪽은 규칙과 외부 도구. 좁으면 CSS가 한 단으로 쌓는다
+  form.replaceChildren(
+    el("div", { className: "form-col" }, basic, environment, seatsSection(s)),
+    el(
+      "div",
+      { className: "form-col" },
+      policy,
+      // 저장된 프로젝트에만: 설정 폴더(.orchestration)가 있어야 파일을 둘 수 있다
+      state.project?.saved ? mcpSection(state.project.path) : null,
+    ),
+  );
 }
 
 // ---- 프로젝트 탭 (VS Code처럼) ----

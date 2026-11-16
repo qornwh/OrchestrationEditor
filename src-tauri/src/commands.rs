@@ -12,6 +12,8 @@ use crate::docker::{
 };
 
 pub struct AppState {
+    /// 데이터 폴더 잠금 (앱이 켜져 있는 동안 쥐고 있는다. 창을 하나만 띄우기 위한 것)
+    pub _lock: std::fs::File,
     pub credentials: CredentialStore,
     pub image_policy: ImagePolicy,
     /// 앱 설정 파일 (settings.toml)

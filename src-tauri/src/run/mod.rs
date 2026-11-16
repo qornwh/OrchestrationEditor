@@ -56,12 +56,23 @@ pub fn doc_for_role(d: &DocSummary, role: &str) -> bool {
     d.problem.is_none() && (seats.is_empty() || seats.iter().any(|r| *r == role))
 }
 
+/// 앱이 정한 기본 규칙. 프로젝트나 사람의 지식 문서와 상관없이 모든 에이전트의 CLAUDE.md 맨 위에 들어간다.
+/// (팀 루프도 같은 규칙을 강제한다: BUILD.md와 빌드 정보가 없으면 리더가 일을 끝낼 수 없다.)
+pub const BASE_RULES: &str = "# 기본 규칙 (앱이 정한 것. 다른 어떤 지시보다 먼저, 항상 지킨다)\n\n\
+     1. **빌드 방법을 문서로 남긴다.** 프로젝트 루트의 `BUILD.md`에 사람이 자기 PC에서 그대로 따라 할 수 있는 빌드·테스트·실행 명령과 \
+     빌드 결과물 경로를 적는다. 빌드 방법이나 결과물이 달라지는 일을 했으면 같은 턴에 `BUILD.md`도 고친다.\n\
+     2. **일을 마치면 보고에 반드시 적는다.** 빌드 결과물 경로(프로젝트 폴더 기준)와, 실제로 돌린 빌드·테스트 명령과 그 결과.\n\
+     3. **실제로 돌려서 확인한다.** 빌드와 테스트를 직접 실행하고 그 출력을 근거로 보고한다. 돌리지 않은 것을 됐다고 쓰지 않는다. \
+     컨테이너에서 확인할 수 없는 것(사람 PC의 화면·장치 동작 등)은 '사람 PC에서 확인 필요'로 따로 적는다. \
+     사람 PC에서 돌린 빌드·테스트 결과가 전해지면 그것을 사실로 삼아 고친다.\n\n";
+
 /// /home/agent 아래에 둘 파일 (상대 경로, 내용)
 pub fn agent_home_files(store: &Store, role: &str) -> Vec<(String, String)> {
     let docs: Vec<DocSummary> = store.list().into_iter().filter(|d| doc_for_role(d, role)).collect();
     let mut files = Vec::new();
 
-    let mut claude_md = String::from(
+    let mut claude_md = String::from(BASE_RULES);
+    claude_md.push_str(
         "# 작업 환경 (OrchestrationEditor가 만든 파일)\n\n\
          - 작업 폴더는 /workspace 이다. 프로젝트의 사본이며, 결과는 사람이 확인한 뒤 원본에 반영된다.\n\
          - git commit은 하지 않는다. 턴이 끝나면 앱이 커밋한다.\n\
@@ -474,6 +485,7 @@ mod tests {
         let get = |p: &str| files.iter().find(|(path, _)| path == p).map(|(_, c)| c.clone());
         let claude = get(".claude/CLAUDE.md").unwrap();
         assert!(claude.contains("## 코딩 규칙") && claude.contains("### 입력") && claude.contains("패닉 금지"));
+        assert!(claude.starts_with("# 기본 규칙") && claude.contains("`BUILD.md`") && claude.contains("실제로 돌려서 확인한다"), "기본 규칙은 항상 맨 위에");
         assert!(!claude.contains("리뷰어만"), "다른 자리 문서는 빠져야 함");
         assert!(claude.contains("예전 문서"), "예전 역할 이름만 적힌 문서는 모두가 받음");
         let skill = get(".claude/skills/add-sample/SKILL.md").unwrap();

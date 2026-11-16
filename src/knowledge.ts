@@ -6,6 +6,7 @@ import { api, errorText, type DocMeta, type DocMode, type DocScope, type DocSumm
 import { $, busy, el, setMsg } from "./dom";
 import { renderMemory } from "./memory";
 import { current, state } from "./state";
+import { isRemote } from "./transport";
 
 const MODES: { mode: DocMode; label: string; short: string; desc: string }[] = [
   {
@@ -185,7 +186,7 @@ function renderEditor() {
         "div",
         { className: "kb-help" },
         el("h2", {}, "문서를 넣는 세 가지 방식"),
-        ...MODES.map((m) => el("div", { className: "kb-help-row" }, el("strong", {}, m.label), el("span", { className: "muted" }, m.desc))),
+        el("div", { className: "kb-help-rows" }, ...MODES.map((m) => el("div", { className: "kb-help-row" }, el("strong", {}, m.label), el("span", { className: "muted" }, m.desc)))),
         el(
           "p",
           { className: "muted small" },
@@ -348,6 +349,7 @@ export function initKnowledge() {
 
   // 파일을 창에 끌어다 놓으면 지식 탭일 때만 가져온다
   const drop = $("kb-drop");
+  if (isRemote) return;
   void getCurrentWebview().onDragDropEvent((event) => {
     if (current !== "knowledge" || !projectPath()) return;
     const p = event.payload;

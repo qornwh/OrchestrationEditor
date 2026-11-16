@@ -1,5 +1,5 @@
 // 작업 컨테이너 탭의 "실행 환경" 패널: 이미지 준비(빌드·불러오기), 스냅샷 내보내기·불러오기.
-import { listen } from "@tauri-apps/api/event";
+import { on } from "./transport";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
 import { api, errorText, type EnvStatus } from "./api";
@@ -57,7 +57,7 @@ export async function renderEnvironment() {
 }
 
 export function initEnvironment() {
-  void listen<string>("env-log", (e) => logLine(e.payload));
+  on<string>("env-log", logLine);
 
   const prepare = $<HTMLButtonElement>("env-prepare");
   prepare.addEventListener("click", () =>

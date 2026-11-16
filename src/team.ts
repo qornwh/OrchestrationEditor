@@ -7,14 +7,15 @@
 // - 끝나면: 팀 작업본과 프로젝트의 차이를 보여 주고, 고른 파일만 반영한다.
 // - 지난 실행: 새로 시작하거나 처음으로 돌아갈 때 보관한 실행을 목록에서 골라 읽기 전용으로 다시 본다
 //   (대화 기록, 팀원 카드와 팀원별 기록, 작업 흐름 그림). 앱을 다시 켜도 남는다.
-import { listen } from "@tauri-apps/api/event";
-import { ask, open } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import { api, errorText, type ChatMessage, type HistoryItem, type Member, type PendingSetup, type RunEvent, type TeamSeats, type TeamState, type Usage, SEATS } from "./api";
 import { $, busy, el } from "./dom";
 import { drawFlow } from "./flow";
 import { current, state } from "./state";
+import { ask, isRemote, on } from "./transport";
 
 /** 리더 이름 (Rust team::protocol::LEADER와 같아야 한다). 리더는 항상 있는 고정 역할이다. */
 const LEADER = "리더";
@@ -44,6 +45,9 @@ const projectPath = () => state.project?.path ?? null;
 
 /** 다음에 보낼 말에 붙일 파일 (PC 경로) */
 let attached: string[] = [];
+/** 이미지 미리보기 (파일 경로 → 화면에 그릴 주소). 붙인 것이 눈에 바로 보이게 한다 */
+const previews = new Map<string, string>();
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 const fileName = (p: string) => p.split(/[\\/]/).pop() || p;
 
@@ -60,38 +64,71 @@ function drawAttached() {
           attached = attached.filter((a) => a !== p);
           drawAttached();
         });
-        return el("span", { className: "file-chip", title: p }, fileName(p), x);
+        const thumb = previews.get(p);
+        return el("span", { className: `file-chip${thumb ? " with-thumb" : ""}`, title: p }, thumb ? el("img", { className: "chip-thumb", src: thumb, alt: "" }) : null, fileName(p), x);
       }),
     );
   }
 }
 
 function addFiles(paths: string[]) {
-  for (const p of paths) if (!attached.includes(p)) attached.push(p);
+  for (const p of paths) {
+    if (attached.includes(p)) continue;
+    attached.push(p);
+    // 고르거나 끌어다 놓은 이미지는 내용을 읽어 미리보기를 만든다 (붙여넣은 것은 이미 있다)
+    if (IMAGE_EXT.test(p) && !previews.has(p)) {
+      void api.teamPreview(p).then(
+        (data) => {
+          previews.set(p, URL.createObjectURL(new Blob([data])));
+          drawAttached();
+        },
+        () => undefined,
+      );
+    }
+  }
   drawAttached();
 }
 
 async function pickAttachments() {
+  // 폰 브라우저에는 PC의 파일 고르기 창이 없다. 폰의 사진·파일을 골라 PC 앱으로 올린다
+  if (isRemote) {
+    const input = el("input", { type: "file", multiple: true });
+    input.addEventListener("change", () => void saveAndAttach([...(input.files ?? [])]));
+    input.click();
+    return;
+  }
   const picked = await open({ multiple: true, title: "팀에 보여 줄 이미지·파일" });
   if (Array.isArray(picked)) addFiles(picked);
   else if (typeof picked === "string") addFiles([picked]);
 }
 
-/** 붙여넣은 이미지(화면 캡처 등)를 파일로 저장해 첨부한다. 글자 붙여넣기는 그대로 둔다 */
-async function onPaste(e: ClipboardEvent) {
+/** 내용으로 받은 파일(붙여넣기, 폰에서 고른 것)을 앱 쪽에 저장하고 첨부한다 */
+async function saveAndAttach(files: File[]) {
   const path = projectPath();
-  const files = [...(e.clipboardData?.files ?? [])];
-  if (!path || files.length === 0) return;
-  e.preventDefault();
+  if (!path) return;
   for (const f of files) {
     try {
-      const data = Array.from(new Uint8Array(await f.arrayBuffer()));
-      addFiles([await api.teamSavePaste(path, f.name || "붙여넣은-이미지.png", data)]);
+      const saved = await api.teamSavePaste(path, f.name || "붙여넣은-이미지.png", f);
+      if (f.type.startsWith("image/")) previews.set(saved, URL.createObjectURL(f));
+      addFiles([saved]);
     } catch (err) {
       lastError = errorText(err);
       message(lastError);
     }
   }
+}
+
+/** 붙여넣은 이미지·파일(화면 캡처, 탐색기에서 복사한 파일)을 저장해 첨부한다. 글자 붙여넣기는 그대로 둔다.
+ *  입력창에 커서가 없어도 실행 탭 어디서든 Ctrl+V면 붙는다. */
+async function onPaste(e: ClipboardEvent) {
+  const path = projectPath();
+  const cd = e.clipboardData;
+  // files가 비어 있어도 items에만 들어 있는 경우가 있어 둘 다 본다
+  let files = [...(cd?.files ?? [])];
+  if (files.length === 0) files = [...(cd?.items ?? [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter((f): f is File => f !== null);
+  if (!path || files.length === 0) return;
+  e.preventDefault();
+  await saveAndAttach(files);
 }
 
 /** 적은 줄 수에 맞춰 입력창 높이를 늘린다 (너무 길면 안에서 스크롤) */
@@ -346,7 +383,10 @@ function setupPanel(p: PendingSetup): HTMLElement {
   const allow = el("button", { type: "button", className: "primary", textContent: "연결 허용" });
   const deny = el("button", { type: "button", textContent: "연결 안 함" });
   const check = () => (allow.disabled = [...inputs.values()].some((i) => !i.value.trim()));
-  const fields = p.missing_secrets.map((name) => {
+  // 토큰 값은 네트워크를 타지 않게 PC에서만 넣는다. 폰에서는 값이 이미 있을 때의 허용과, 거절만 된다
+  const pcOnly = isRemote && p.missing_secrets.length > 0;
+  allow.hidden = pcOnly;
+  const fields = pcOnly ? [el("p", { className: "msg warn" }, `토큰 값(${p.missing_secrets.join(", ")})이 필요한 연결입니다. PC에서 값을 넣고 허용해 주세요. 여기서는 거절만 할 수 있습니다.`)] : p.missing_secrets.map((name) => {
     const input = el("input", { type: "password", placeholder: `${name} 값 붙여넣기`, autocomplete: "off" });
     input.setAttribute("aria-label", `${name} 값`);
     input.addEventListener("input", check);
@@ -488,6 +528,12 @@ function drawSide() {
     ...t.members.map((m) => card(m.name, seatText(m.role, m.can_write), shownStatus(t, m), m.task, { usage: m.usage, started: live ? m.turn_started : null, turns: m.turns })),
   ];
   if (!viewing && (t.preparing || logs.has("환경"))) cards.unshift(card("환경", "실행 환경", t.preparing ? "working" : "idle", t.preparing ? "이미지 준비 중" : "준비됨", {}));
+  // 이 PC에서 빌드·테스트한 기록 (누르면 출력이 열린다)
+  if (!viewing && (t.pc_check || logs.has("PC 확인"))) {
+    const pc = t.pc_check;
+    const failed = pc && !pc.running && (pc.build_ok === false || pc.test_ok === false || pc.output_exists === false);
+    cards.push(card("PC 확인", "이 PC에서 빌드·테스트", pc?.running ? "working" : failed ? "failed" : "idle", pc?.running ? "돌리는 중" : failed ? "실패 — 눌러서 출력 보기" : pc ? "통과" : "", {}));
+  }
   $("team-members").replaceChildren(...cards);
   drawAgentLog();
 }
@@ -519,7 +565,7 @@ function card(name: string, role: string, status: string, task: string, extra: C
     el(
       "div",
       { className: "mc-top" },
-      name === "환경" ? el("span", { className: "avatar c-s" }, "⚙") : avatar(name),
+      name === "환경" || name === "PC 확인" ? el("span", { className: "avatar c-s" }, name === "환경" ? "⚙" : "PC") : avatar(name),
       el("div", { className: "mc-name" }, el("strong", {}, name), el("span", { className: "muted small" }, role)),
       working && extra.started ? el("span", { className: "mc-timer num", dataset: { turnStart: String(extra.started) } }, since(extra.started, null)) : null,
       el("span", { className: `status st-${status}` }, label),
@@ -674,6 +720,7 @@ async function drawReview() {
         el("div", { className: "plan-actions" }, again, resumeBtn),
       ),
       ...(limitNote ? [limitNote] : []),
+      buildBox(team),
     );
     return;
   }
@@ -755,6 +802,71 @@ async function drawReview() {
     ),
     ...(team.review.length ? [pickBar, el("div", { className: "file-list scroll" }, ...rows)] : [el("p", { className: "muted" }, "바뀐 파일이 없습니다.")]),
     el("div", { className: "plan-actions" }, discard, resumeBtn, apply),
+    buildBox(team),
+  );
+}
+
+/** 프로젝트 폴더 기준 경로를 이 PC의 전체 경로로 */
+function pcPath(rel: string): string {
+  const base = (projectPath() ?? "").replace(/[\\/]+$/, "");
+  return `${base}\\${rel.replace(/\//g, "\\")}`;
+}
+
+function revealButton(path: string, label: string): HTMLButtonElement {
+  const b = el("button", { type: "button", className: "link", textContent: label });
+  b.addEventListener("click", () => void revealItemInDir(path).catch((e) => message(`폴더를 열지 못했습니다: ${errorText(e)}`)));
+  return b;
+}
+
+/** 빌드 방법 · 결과물 경로 · 이 PC에서 돌려 본 결과. 팀이 멈춘 뒤 결과 칸에 항상 보여 준다 */
+function buildBox(t: TeamState): HTMLElement {
+  const b = t.build;
+  if (!b) {
+    return el(
+      "div",
+      { className: "build-box" },
+      el("strong", {}, "빌드와 결과물"),
+      el("p", { className: "muted small" }, "팀이 아직 빌드 방법을 적지 않았습니다. 리더는 빌드 방법 문서(BUILD.md)와 빌드 명령·결과물 경로를 적어야만 일을 끝낼 수 있습니다. '이어서 하기'로 끝까지 진행하게 하세요."),
+    );
+  }
+  const row = (label: string, ...value: (Node | string | null)[]) => el("div", { className: "build-row" }, el("span", { className: "muted small" }, label), el("div", { className: "build-val" }, ...value));
+  const pc = t.pc_check;
+  const word = (v: boolean | null) => (v === true ? "성공" : v === false ? "실패" : "돌리지 않음");
+  let result: HTMLElement;
+  if (!pc) result = el("span", { className: "muted small" }, "아직 이 PC에서 돌려 보지 않았습니다. 팀은 컨테이너 안에서만 확인했습니다.");
+  else if (pc.running) result = el("span", {}, el("span", { className: "spinner" }), " 이 PC에서 빌드·테스트하는 중… (오른쪽 'PC 확인' 카드에서 진행 상황)");
+  else {
+    const ok = pc.build_ok !== false && pc.test_ok !== false && pc.output_exists !== false;
+    const parts = [`빌드 ${word(pc.build_ok)}`, `테스트 ${word(pc.test_ok)}`, pc.output_exists === null ? "" : `결과물 ${pc.output_exists ? "있음" : "없음"}`].filter(Boolean).join(" · ");
+    result = el(
+      "div",
+      {},
+      el("strong", { className: ok ? "ok-text" : "warn-text" }, `${ok ? "✓" : "✗"} ${parts}`),
+      pc.at ? el("span", { className: "muted small" }, ` · ${when(pc.at)}`) : null,
+      pc.tail ? el("pre", { className: "output" }, pc.tail) : null,
+      ok ? null : el("p", { className: "muted small" }, "'이어서 하기'를 누르면 이 결과가 리더에게 전해져 팀이 고칩니다."),
+    );
+  }
+  const run = el("button", { type: "button", textContent: pc && !pc.running ? "이 PC에서 다시 빌드·테스트" : "이 PC에서 빌드·테스트", disabled: !!pc?.running || (!b.command && !b.test) });
+  run.addEventListener("click", () =>
+    busy(run, async () => {
+      const path = projectPath();
+      if (!path) return;
+      const pending = team?.phase === "review" && team.review.length ? `\n\n아직 반영하지 않은 파일이 ${team.review.length}개 있습니다. 반영하지 않은 변경은 이 PC의 프로젝트 폴더에 없습니다.` : "";
+      const ok = await ask(`팀이 적은 명령을 이 PC의 프로젝트 폴더에서 실행합니다.\n\n빌드: ${b.command || "(없음)"}\n테스트: ${b.test || "(없음)"}${pending}`, { title: "이 PC에서 빌드·테스트", kind: "warning" });
+      if (ok) await withState(api.teamPcCheck(path));
+    }),
+  );
+  return el(
+    "div",
+    { className: "build-box" },
+    el("strong", {}, "빌드와 결과물"),
+    row("빌드 방법 문서", el("span", { className: "mono" }, pcPath("BUILD.md")), revealButton(pcPath("BUILD.md"), "폴더에서 보기")),
+    row("빌드 명령", el("span", { className: "mono" }, b.command || "(빌드 없음)")),
+    row("테스트 명령", el("span", { className: "mono" }, b.test || "(테스트 없음)")),
+    b.output ? row("결과물 경로", el("span", { className: "mono" }, pcPath(b.output)), revealButton(pcPath(b.output), "폴더에서 보기")) : null,
+    row("이 PC에서 확인", result),
+    el("div", { className: "plan-actions" }, run),
   );
 }
 
@@ -848,21 +960,29 @@ export function initTeam() {
   const sayBox = $<HTMLTextAreaElement>("team-say");
   sayBox.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    // 폰의 화면 키보드에서는 Enter가 줄바꿈이다. 보낼 때는 버튼을 누른다
+    if (isRemote && window.matchMedia("(pointer: coarse)").matches) return;
     e.preventDefault();
     ($("team-say-form") as HTMLFormElement).requestSubmit();
   });
   sayBox.addEventListener("input", fitSay);
-  sayBox.addEventListener("paste", (e) => void onPaste(e));
-  $("team-goal").addEventListener("paste", (e) => void onPaste(e as ClipboardEvent));
+  // 붙여넣기는 실행 탭 어디서든 받는다 (입력창을 먼저 누르지 않아도). 다른 화면의 입력 칸에는 끼어들지 않는다
+  document.addEventListener("paste", (e) => {
+    if (current !== "run" || viewing) return;
+    const t = e.target as HTMLElement | null;
+    const typing = t instanceof HTMLInputElement || (t instanceof HTMLTextAreaElement && t.id !== "team-say" && t.id !== "team-goal");
+    if (!typing) void onPaste(e);
+  });
   for (const id of ["team-attach", "team-goal-attach"]) {
     const b = $<HTMLButtonElement>(id);
     b.addEventListener("click", () => busy(b, pickAttachments));
   }
   // 실행 탭에서 창에 파일을 끌어다 놓으면 첨부한다 (지식 탭의 가져오기와 겹치지 않는다)
-  void getCurrentWebview().onDragDropEvent((event) => {
-    if (current !== "run" || !projectPath() || viewing) return;
-    if (event.payload.type === "drop") addFiles(event.payload.paths);
-  });
+  if (!isRemote)
+    void getCurrentWebview().onDragDropEvent((event) => {
+      if (current !== "run" || !projectPath() || viewing) return;
+      if (event.payload.type === "drop") addFiles(event.payload.paths);
+    });
 
   const stop = $<HTMLButtonElement>("team-stop");
   stop.addEventListener("click", () =>
@@ -874,14 +994,14 @@ export function initTeam() {
     }),
   );
 
-  void listen<{ project: string; state: TeamState }>("team-state", (e) => {
-    if (e.payload.project.toLowerCase() !== projectPath()?.toLowerCase()) return;
-    team = e.payload.state;
+  on<{ project: string; state: TeamState }>("team-state", (p) => {
+    if (p.project.toLowerCase() !== projectPath()?.toLowerCase()) return;
+    team = p.state;
     if (current === "run") draw();
   });
-  void listen<{ project: string; event: RunEvent }>("team-event", (e) => {
-    if (e.payload.project.toLowerCase() !== projectPath()?.toLowerCase()) return;
-    const ev = e.payload.event;
+  on<{ project: string; event: RunEvent }>("team-event", (p) => {
+    if (p.project.toLowerCase() !== projectPath()?.toLowerCase()) return;
+    const ev = p.event;
     const list = logs.get(ev.task) ?? [];
     list.push(ev);
     logs.set(ev.task, list);
@@ -898,6 +1018,12 @@ export function initTeam() {
         if (atBottom) box.scrollTop = box.scrollHeight;
       }
     }
+  });
+  // 모바일 접속: 연결이 끊겼다 다시 붙으면 그 사이에 놓친 대화와 펼쳐 둔 기록을 다시 읽는다
+  document.addEventListener("remote-resync", () => {
+    if (current !== "run" || !projectPath()) return;
+    void renderTeam();
+    if (focused && !viewing) void loadLog(focused);
   });
   document.addEventListener("project-changed", () => {
     logs.clear();

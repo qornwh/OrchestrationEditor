@@ -135,7 +135,7 @@ const MAX_ATTACH_FILES: usize = 10;
 const MAX_ATTACH_BYTES: u64 = 25 * 1024 * 1024;
 
 /// 첨부 파일 사본을 두는 폴더: 앱 데이터/runs/<프로젝트>/team/attachments
-fn attach_dir(state: &AppState, dir: &Path) -> PathBuf {
+pub(crate) fn attach_dir(state: &AppState, dir: &Path) -> PathBuf {
     team_dir(&state.data_dir, dir).join("attachments")
 }
 
@@ -203,6 +203,24 @@ pub fn team_save_paste(state: State<'_, AppState>, project: String, name: String
     let path = dest.join(name);
     std::fs::write(&path, data).map_err(|e| RunError::Invalid(format!("붙여넣은 내용을 저장하지 못했습니다: {e}")))?;
     Ok(path.display().to_string())
+}
+
+/// 모바일 접속으로 한 동작을 팀 대화에 남긴다 (누가 어디서 눌렀는지 나중에 알 수 있게, 기획서 21.4).
+pub(crate) fn remote_note(app: &AppHandle, state: &AppState, project: &str, text: &str) {
+    let h = handle(state, project);
+    // 팀이 없는데(목표 입력 화면) 늦게 도착한 요청이면 남길 대화가 없다
+    if h.snapshot().phase == TeamPhase::Idle {
+        return;
+    }
+    let s = h.update(|s| {
+        s.push(SYSTEM, None, MsgKind::System, text.to_string());
+    });
+    notifier(app, project)(&s);
+}
+
+/// 허용을 기다리는 외부 도구에 아직 값이 없는 토큰이 있는지 (모바일에서는 토큰을 넣지 않는다)
+pub(crate) fn setup_needs_secret(state: &AppState, project: &str) -> bool {
+    handle(state, project).snapshot().pending_setup.is_some_and(|p| !p.missing_secrets.is_empty())
 }
 
 fn busy(s: &TeamState) -> bool {
@@ -287,8 +305,19 @@ pub async fn team_resume(app: AppHandle, state: State<'_, AppState>, project: St
     if let (Some(n), Ok(mut inbox)) = (&note, h.user_inbox.lock()) {
         inbox.push(n.clone());
     }
+    // 사람 PC에서 확인한 결과가 있고 아직 전하지 않았으면 리더에게 전한다 (실패했으면 고치게)
+    if let (Some(b), Some(pc)) = (&before.build, &before.pc_check) {
+        if !pc.running && !pc.reported {
+            if let Ok(mut inbox) = h.user_inbox.lock() {
+                inbox.push(runner::pc_summary(b, pc));
+            }
+        }
+    }
     h.cancel.store(false, Ordering::SeqCst);
     let s = h.update(|s| {
+        if let Some(pc) = s.pc_check.as_mut() {
+            pc.reported = true;
+        }
         s.phase = TeamPhase::Running;
         s.stopped = false;
         s.ended = None;
@@ -328,6 +357,42 @@ pub fn team_say(app: AppHandle, state: State<'_, AppState>, project: String, tex
     notifier(&app, &project)(&s);
     h.wake.notify_waiters();
     Ok(s)
+}
+
+/// 사람 PC의 프로젝트 폴더에서 빌드·테스트를 돌린다 (리더가 적은 명령). 결과는 팀 상태의 pc_check에 남고,
+/// 진행 기록은 "PC 확인" 이름으로 실시간으로 나온다. 팀이 일하는 중에는 돌리지 않는다.
+#[tauri::command]
+pub async fn team_pc_check(app: AppHandle, state: State<'_, AppState>, project: String) -> CmdResult<TeamState> {
+    let dir = project_dir(&project)?;
+    let h = handle(&state, &project);
+    let s = h.snapshot();
+    if busy(&s) {
+        return Err(RunError::Invalid("팀이 일하는 중입니다. 끝난 뒤에 확인하세요".into()).into());
+    }
+    if s.build.is_none() {
+        return Err(RunError::Invalid("팀이 아직 빌드 방법을 적지 않았습니다. 이어서 하기로 끝까지 진행하게 하세요".into()).into());
+    }
+    if s.pc_check.as_ref().is_some_and(|p| p.running) {
+        return Err(RunError::Invalid("이미 PC에서 확인하는 중입니다".into()).into());
+    }
+    let d = driver(&app, &state, &project, dir, s.goal.clone(), manager(&state)?);
+    let s = h.update(|s| s.pc_check = Some(crate::team::PcCheck { running: true, ..Default::default() }));
+    notifier(&app, &project)(&s);
+    let hh = h.clone();
+    tauri::async_runtime::spawn(async move { runner::pc_check(&hh, &d).await });
+    Ok(s)
+}
+
+/// 이미지 미리보기용: 붙인 이미지 파일의 내용을 그대로 돌려준다 (이미지 확장자만, 10MB까지).
+#[tauri::command]
+pub fn team_preview(path: String) -> CmdResult<tauri::ipc::Response> {
+    let p = Path::new(path.trim());
+    let is_image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"));
+    let small = std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 10 * 1024 * 1024);
+    if !is_image || !small {
+        return Err(RunError::Invalid("미리 볼 수 없는 파일입니다".into()).into());
+    }
+    Ok(tauri::ipc::Response::new(std::fs::read(p).map_err(|e| RunError::Invalid(e.to_string()))?))
 }
 
 /// 리더가 붙이려는 외부 도구(토큰을 넘기는 MCP 서버)를 허용하거나 거절한다.

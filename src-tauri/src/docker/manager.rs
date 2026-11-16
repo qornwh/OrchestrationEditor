@@ -226,8 +226,12 @@ impl DockerManager {
 
     /// 새 볼륨은 root 소유라 실행 사용자(UID 1000)가 쓸 수 없다. root로 한 번 열어 둔다 (/tmp처럼 1777).
     /// 컨테이너는 모든 권한(capability)을 뺀 상태지만, 폴더 주인(root)이 권한을 바꾸는 데는 따로 권한이 필요 없다.
-    async fn open_team_dir(&self, task: &TaskId) -> DockerResult<()> {
-        let mut req = ExecRequest::new(vec!["sh".into(), "-c".into(), format!("test -w {TEAM_DIR} || chmod 1777 {TEAM_DIR}")]);
+    ///
+    /// 예전에는 `test -w /team || chmod`로 했는데, root로 실행하면 `test -w`가 늘 참이라 chmod가 한 번도 돌지 않았다.
+    /// 그래서 새로 만든 볼륨에서는 팀원이 노트(/team/notes.md)와 공유 산출물을 쓰지 못했다. 지금은 권한 숫자를 직접 본다.
+    /// 이미 만들어진 컨테이너도 고쳐지도록 턴마다 부른다 (이미 열려 있으면 아무것도 하지 않는다).
+    pub async fn open_team_dir(&self, task: &TaskId) -> DockerResult<()> {
+        let mut req = ExecRequest::new(vec!["sh".into(), "-c".into(), format!("[ \"$(stat -c %a {TEAM_DIR})\" = 1777 ] || chmod 1777 {TEAM_DIR}")]);
         req.timeout = Duration::from_secs(15);
         req.user = Some("0".into());
         let result = self.exec(task, req).await?;

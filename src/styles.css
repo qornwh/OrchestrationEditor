@@ -20,6 +20,8 @@
   --selected: #fbefec;
   --font: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
   --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  /* 작업 영역의 좌우 여백. 창이 좁아지면 같이 줄어든다 */
+  --pad: clamp(14px, 2.2vw, 28px);
   color-scheme: light;
 }
 
@@ -84,7 +86,7 @@ h2 { font-size: 15px; margin: 0; font-weight: 600; }
 .engine { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 /* 본문 */
-.shell { flex: 1; display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 0; }
+.shell { flex: 1; display: grid; grid-template-columns: clamp(190px, 18vw, 240px) minmax(0, 1fr); min-height: 0; }
 
 /* 선택한 프로젝트 머리말 + 프로젝트별 탭 */
 .project-bar {
@@ -92,12 +94,12 @@ h2 { font-size: 15px; margin: 0; font-weight: 600; }
   top: 0;
   z-index: 3;
   background: var(--bg);
-  margin: 0 -28px 16px;
-  padding: 16px 28px 0;
+  margin: 0 calc(-1 * var(--pad)) 16px;
+  padding: 16px var(--pad) 0;
   border-bottom: 1px solid var(--line);
 }
 .pbar-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-.ptabs-nav { display: flex; gap: 2px; margin-top: 12px; }
+.ptabs-nav { display: flex; gap: 2px; margin-top: 12px; overflow-x: auto; scrollbar-width: none; }
 .ptabs-nav button {
   border: 0;
   border-bottom: 2px solid transparent;
@@ -105,10 +107,13 @@ h2 { font-size: 15px; margin: 0; font-weight: 600; }
   background: none;
   color: var(--muted);
   padding: 8px 14px;
+  white-space: nowrap;
+  flex: none;
 }
 .ptabs-nav button:hover:not(:disabled) { color: var(--fg); border-bottom-color: var(--line); }
 .ptabs-nav button.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
-.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.toolbar > .head-actions { margin-left: auto; }
 
 /* 왼쪽 프로젝트 목록 */
 .sidebar {
@@ -187,11 +192,12 @@ h2 { font-size: 15px; margin: 0; font-weight: 600; }
 .pitem:hover .pitem-close, .pitem.active .pitem-close, .pitem:focus-within .pitem-close { visibility: visible; }
 .pitem-close:hover { background: var(--line); color: var(--fg); }
 
-.views { overflow: auto; padding: 0 28px 48px; }
-/* 설정·지식·점검 화면은 읽기 좋은 폭까지만 넓힌다 (너무 넓으면 눈이 줄을 따라가기 어렵다) */
-.views > section { max-width: 1120px; display: grid; gap: 16px; }
-/* 실행(팀) 화면은 창 너비를 다 쓴다. 대화·흐름 그림·팀원 카드가 넓을수록 읽기 쉽다 */
-.views > section[data-view="run"] { max-width: none; }
+.views { overflow: auto; padding: 0 var(--pad) 48px; }
+/* 모든 화면이 창 너비를 다 쓴다 (오른쪽에 빈 띠를 남기지 않는다).
+   넓은 창에서는 각 화면이 안쪽을 여러 단으로 나눠 줄이 너무 길어지지 않게 한다 */
+.views > section { display: grid; gap: 16px; align-content: start; }
+/* 화면 맨 위의 빈 안내 줄은 자리를 차지하지 않게 */
+.views > section > .msg:empty { display: none; }
 
 .view-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 20px; }
 .view-head.sticky {
@@ -344,7 +350,9 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--fg); fo
 .summary.ready { background: var(--ok-soft); color: var(--ok); }
 .summary.blocked { background: var(--bad-soft); color: var(--bad); }
 .summary:empty { display: none; }
-.issues { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+/* 고칠 항목은 한 줄을 다 쓰고, 통과한 항목은 폭에 맞춰 여러 칸으로 촘촘히 놓는다 */
+.issues { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px 8px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+.issue:not(.pass), .issue.pass:has(> button) { grid-column: 1 / -1; }
 .issue {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -357,7 +365,9 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--fg); fo
 }
 
 /* 통과한 항목은 눈에 덜 띄게 (문제가 먼저 보이도록) */
-.issue.pass { background: transparent; padding: 6px 12px; }
+.issue.pass { background: transparent; padding: 7px 12px; grid-template-columns: auto minmax(0, 1fr); }
+.issue.pass > :empty { display: none; }
+.issue.pass:has(> button) { grid-template-columns: auto minmax(0, 1fr) auto; }
 .issue.pass .issue-msg { color: var(--muted); }
 
 /* 작업 컨테이너 */
@@ -394,12 +404,12 @@ td.empty { color: var(--muted); text-align: center; padding: 20px; }
 
 /* 토큰 */
 .cred-rows { display: grid; gap: 8px; }
-.cred-row {
-  display: grid;
-  grid-template-columns: 70px 150px minmax(160px, 1fr) auto auto minmax(0, 200px);
-  gap: 8px;
-  align-items: center;
-}
+/* 이름 · 상태 · 입력 칸 · 버튼이 한 줄에 서고, 좁으면 입력 칸부터 다음 줄로 내려간다 */
+.cred-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cred-row .cred-name { flex: 0 0 64px; }
+.cred-row input { flex: 1 1 200px; }
+.cred-row > .muted, .cred-row > .msg { flex: 1 1 100%; min-height: 0; }
+.cred-row > .muted:empty { display: none; }
 .cred-name { font-size: 14px; color: var(--fg); font-weight: 600; }
 .cred-row .pill { justify-self: start; }
 /* 아직 실행에 쓰지 않는 공급자는 접어 둔다 */
@@ -442,18 +452,17 @@ td.empty { color: var(--muted); text-align: center; padding: 20px; }
   .shell { grid-template-columns: 1fr; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 180px; }
   .ptabs-nav { overflow-x: auto; }
-  .cred-row { grid-template-columns: 1fr 1fr; }
 }
 
 
 /* 프로젝트 설정: 폼/원문 탭과 각 묶음 사이 여백 */
 #project-editor { display: grid; gap: 22px; }
-.settings-form { gap: 24px; padding-top: 6px; }
+.settings-form { gap: 20px; padding-top: 6px; }
 .section { padding: 14px 18px 18px; gap: 14px; }
 .section legend { font-size: 14px; }
 
 /* 묶음 설명 */
-.section-desc { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; max-width: 78ch; }
+.section-desc { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
 
 /* 지식 탭 */
 .budget { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
@@ -463,7 +472,7 @@ td.empty { color: var(--muted); text-align: center; padding: 20px; }
 .budget.over .fill { background: var(--bad); }
 .budget-note { color: var(--bad); }
 
-.kb { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
+.kb { display: grid; grid-template-columns: clamp(240px, 24%, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
 .kb-list { display: grid; gap: 14px; position: sticky; top: 150px; max-height: calc(100vh - 220px); overflow-y: auto; padding-right: 4px; }
 .kb-group { display: grid; gap: 4px; }
 .kb-group-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px 4px; border-bottom: 1px solid var(--line); }
@@ -494,7 +503,7 @@ td.empty { color: var(--muted); text-align: center; padding: 20px; }
 .label-text { font-size: 13px; font-weight: 500; }
 .kb-body { width: 100%; min-height: 360px; line-height: 1.6; }
 /* 프로젝트 메모리: 지식 문서 아래 전체 폭. 노트는 길어질 수 있어 세로로 늘릴 수 있게 */
-.kb-memory { margin-top: 16px; }
+.kb-memory { margin-top: 4px; }
 .kb-memory h2 { margin: 0; font-size: 15px; }
 .kb-memory p { margin: 0; }
 .memory-notes { min-height: 220px; resize: vertical; font-size: 12.5px; }
@@ -534,14 +543,14 @@ td.empty { color: var(--muted); text-align: center; padding: 20px; }
   pointer-events: none;
 }
 
-@media (max-width: 1000px) {
+@media (max-width: 1100px) {
   .kb { grid-template-columns: 1fr; }
   .kb-list { position: static; max-height: none; }
 }
 
 /* 실행 환경 패널 */
 .env-status { display: grid; gap: 6px; }
-.env-row { display: grid; grid-template-columns: 70px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: 13px; }
+.env-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: 13px; }
 .env-row .mono { overflow-wrap: anywhere; }
 .env-log { max-height: 240px; }
 
@@ -673,9 +682,14 @@ details.devtools .panel { margin-top: 12px; }
 .c-4 { --c: var(--c4); } .c-5 { --c: var(--c5); } .c-6 { --c: var(--c6); } .c-7 { --c: var(--c7); }
 .c-8 { --c: var(--c8); } .c-u { --c: var(--cu); } .c-s { --c: var(--cs); }
 
-.team-board { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
-@media (max-width: 1100px) { .team-board { grid-template-columns: 1fr; } }
-.team-chat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; display: grid; grid-template-rows: auto 1fr auto; min-height: 560px; max-height: calc(100vh - 170px); }
+/* 대화 · 작업 흐름 · 팀원 세 칸은 같은 높이(--board-h)를 써서 위아래 끝이 맞는다 */
+.team-board { --board-h: max(520px, calc(100vh - 176px)); display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
+@media (max-width: 1100px) {
+  .team-board { grid-template-columns: 1fr; }
+  /* 한 단으로 쌓일 때 팀원 칸은 따라다니지 않고 제 길이대로 놓인다 */
+  .team-board .team-side { position: static; max-height: none; overflow: visible; }
+}
+.team-chat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: var(--board-h); }
 .chat-head { padding: 14px 20px; border-bottom: 1px solid var(--line); display: grid; gap: 2px; }
 .timeline { overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 18px; }
 
@@ -713,7 +727,7 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 .say-bar.asking input { border-color: var(--warn); }
 
 /* 팀원 카드가 많아도 화면 안에 들어오게 오른쪽 칸 안에서만 스크롤 */
-.team-side { display: grid; gap: 12px; position: sticky; top: 140px; max-height: calc(100vh - 160px); overflow-y: auto; align-content: start; padding-right: 2px; }
+.team-side { display: grid; gap: 12px; position: sticky; top: 128px; max-height: var(--board-h); overflow-y: auto; align-content: start; padding-right: 2px; }
 .side-status { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .status-line { display: grid; gap: 2px; }
 .members { display: grid; gap: 8px; }
@@ -735,7 +749,12 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 /* ---- 작업 흐름 (DAG): 실행 탭 왼쪽, 대화 기록 아래 ---- */
 .team-main { display: grid; gap: 20px; align-content: start; min-width: 0; }
 /* 아주 넓은 창에서는 대화와 흐름 그림을 나란히 놓는다 */
-@media (min-width: 1600px) { .team-main { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; } }
+@media (min-width: 1600px) {
+  .team-main { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; }
+  /* 나란히 놓일 때 흐름 그림도 대화 칸과 같은 높이를 채우고, 그림은 그 안에서 스크롤 */
+  .team-flow { height: var(--board-h); grid-template-rows: auto minmax(0, 1fr); }
+  .team-flow .flow-wrap, .team-flow .flow-scroll { height: 100%; min-height: 0; max-height: none; }
+}
 .team-flow { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px 18px; display: grid; gap: 12px; min-width: 0; }
 .flow-legend { display: flex; flex-wrap: wrap; gap: 12px; }
 .flow-legend .lg::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; border: 1.5px solid var(--muted); }
@@ -823,3 +842,127 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 .file-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--chip); border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-x { border: 0; background: transparent; padding: 0 6px; font-size: 14px; line-height: 1; color: var(--muted); cursor: pointer; }
 .chip-x:hover:not(:disabled) { color: var(--fg); background: transparent; }
+
+/* 첨부 이미지 미리보기 */
+.file-chip.with-thumb { padding-left: 4px; border-radius: 8px; }
+.chip-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 6px; margin-right: 4px; }
+
+/* 결과 칸: 빌드 방법 · 결과물 경로 · 이 PC에서 확인 */
+.build-box { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-top: 12px; }
+.build-row { display: grid; grid-template-columns: 120px 1fr; gap: 12px; align-items: baseline; }
+.build-val { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; min-width: 0; word-break: break-all; }
+.build-box pre.output { max-height: 220px; overflow: auto; margin: 6px 0 0; width: 100%; }
+.ok-text { color: var(--ok); }
+
+/* ---- 모바일 접속 (기획서 21장) ---- */
+/* 앱 설정의 모바일 접속 칸 (PC) */
+.remote-info { display: grid; gap: 6px; }
+.remote-info p { margin: 0; overflow-wrap: anywhere; }
+.remote-devices { display: grid; gap: 6px; }
+.remote-device { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.remote-pair { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+.remote-pair[hidden] { display: none; }
+.remote-qr { background: #fff; padding: 10px; border-radius: 8px; line-height: 0; }
+.remote-qr svg { width: 200px; height: 200px; }
+.remote-pair-text { display: grid; gap: 6px; flex: 1 1 260px; }
+.remote-pair-text p { margin: 0; }
+.remote-url { overflow-wrap: anywhere; user-select: all; }
+
+/* 폰 브라우저로 열었을 때 (body.remote). 폰에서 못 하는 동작(새 목표, 결과 반영, 설정)은 숨긴다.
+   이어서 하기는 대화 아래 입력창의 버튼으로 한다 */
+.remote-only { display: none; }
+body.remote .remote-only { display: block; margin: 0; }
+body.remote #project-add,
+body.remote .pitem-close,
+body.remote .side-foot,
+body.remote .ptabs-nav,
+body.remote #project-actions,
+body.remote #engine-refresh,
+body.remote #team-goal-panel > :not(.remote-only),
+body.remote #team-review .plan-actions,
+body.remote #team-review .pick-bar,
+body.remote #team-review input[type="checkbox"],
+body.remote .build-box .link { display: none !important; }
+/* 폰에서 입력 칸을 눌러도 화면이 확대되지 않게 (iOS는 16px보다 작으면 확대한다) */
+body.remote textarea, body.remote input { font-size: 16px; }
+
+/* 좁은 화면: 프로젝트 목록을 위에 한 줄로 두고, 팀 화면은 대화 → 팀원 순으로 쌓는다 */
+@media (max-width: 760px) {
+  body.remote .side-brand, body.remote .side-head { display: none; }
+  body.remote .sidebar { max-height: none; flex-direction: row; align-items: center; }
+  body.remote .plist { flex-direction: row; overflow-x: auto; padding: 8px; }
+  body.remote .pitem { flex: none; }
+  body.remote .pitem-path { display: none; }
+  body.remote .side-engine { border-top: 0; margin: 0 8px 0 0; padding: 0; }
+  body.remote #engine-detail { display: none; }
+  body.remote .shell { grid-template-rows: auto minmax(0, 1fr); }
+  body.remote .views { padding: 0 12px 32px; }
+  body.remote .project-bar { margin: 0 -12px 12px; padding: 10px 12px; }
+  body.remote #project-path { display: none; }
+  body.remote .team-chat { height: auto; }
+  body.remote .timeline { padding: 12px; overflow-y: visible; }
+  body.remote .team-side { position: static; max-height: none; }
+  /* 입력창은 긴 대화를 읽는 동안에도 화면 아래에 붙어 있다 (리더 질문에 바로 답할 수 있게) */
+  body.remote .say-bar { position: sticky; bottom: 0; z-index: 2; background: var(--surface); padding: 10px 12px; gap: 8px; border-radius: 0 0 10px 10px; }
+  body.remote .say-bar button { padding-left: 12px; padding-right: 12px; }
+  body.remote .chat-head { padding: 12px; }
+  body.remote .team-flow { padding: 12px; overflow-x: auto; }
+  body.remote .side-status { flex-wrap: wrap; }
+  body.remote .setup-panel .plan-actions { flex-wrap: wrap; }
+  body.remote #team-review, body.remote .panel.roomy { padding: 14px; }
+}
+
+/* ---- 폼 배치: 넓으면 두 단, 좁으면 한 단 ---- */
+/* 프로젝트 설정: 묶음을 두 단으로 나눈다 (한 단이 440px보다 좁아지면 자동으로 한 단) */
+.settings-form { grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); align-items: start; }
+.form-col { display: grid; gap: 20px; min-width: 0; align-content: start; }
+/* 짧은 값(메모리 · CPU)은 한 줄에 나란히 */
+.field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 12px; align-items: start; }
+
+/* 체크박스·라디오는 입력 칸처럼 늘어나지 않는다 (.field input { width: 100% } 를 되돌린다) */
+.field input[type="checkbox"], .field input[type="radio"],
+.kb-editor .field input[type="checkbox"], .kb-editor .field input[type="radio"] { width: auto; }
+label.check input, .mode-card input { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--accent); }
+.mode-card input { margin-top: 3px; }
+/* 켜고 끄는 설정: 체크박스 바로 옆에 이름, 그 아래 같은 들여쓰기로 설명 */
+.check-field { gap: 4px; padding-top: 12px; border-top: 1px solid var(--line); }
+.check-field label.check { align-items: flex-start; gap: 10px; font-size: 13.5px; font-weight: 500; line-height: 1.45; cursor: pointer; }
+.check-field label.check input { margin-top: 2px; }
+.check-field .hint { padding-left: 26px; line-height: 1.6; }
+
+/* 지식 탭의 안내: 세 방식을 폭에 맞춰 나란히 */
+.kb-help-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 12px; }
+.kb-help-row { align-content: start; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); gap: 4px; }
+.kb-help-row .muted { font-size: 13px; }
+.kb-editor-head { flex-wrap: wrap; }
+
+/* 앱 설정: 패널을 두 단으로 */
+.app-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 16px; align-items: start; }
+.app-col { display: grid; gap: 16px; min-width: 0; align-content: start; }
+.panel-head > .mono { overflow-wrap: anywhere; min-width: 0; }
+
+/* 작업 컨테이너 표: 좁아지면 표 안에서 가로 스크롤 (글자가 세로로 꺾이지 않게) */
+.table-wrap table { min-width: 640px; }
+#task-rows td:first-child { white-space: nowrap; }
+
+/* 좁은 창 (PC에서 창을 줄였을 때 포함) */
+@media (max-width: 760px) {
+  /* 사이드바는 위쪽 한 줄 띠가 된다: 프로젝트(가로 스크롤) · 추가 · Docker 상태 · 앱 설정 */
+  .sidebar { flex-direction: row; align-items: center; flex-wrap: wrap; max-height: none; padding: 6px 8px; gap: 4px 6px; }
+  .side-brand, .side-head > span, .pitem-path, .side-engine #engine-detail { display: none; }
+  .plist { order: 1; flex: 1 1 200px; flex-direction: row; overflow-x: auto; padding: 0; scrollbar-width: none; }
+  .plist-empty { margin: 0 4px; }
+  .pitem { flex: none; }
+  .side-head { order: 2; padding: 0; }
+  .side-engine { order: 3; margin: 0; padding: 0; border-top: 0; }
+  .side-foot { order: 4; margin: 0; white-space: nowrap; }
+  .head-actions .msg { max-width: none; text-align: left; }
+  .panel, .kb-editor { padding: 14px; }
+  .panel.roomy { padding: 16px; }
+  .section { padding: 12px 14px 16px; }
+  .head-actions select { max-width: 100%; }
+  .seat-overrides > .seat-row { margin-left: 0; }
+  .build-row, .kv { grid-template-columns: 1fr; gap: 2px; }
+  .secret-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .secret-row.secret-add { grid-template-columns: 1fr; }
+}

@@ -15,6 +15,7 @@ import { openProject } from "./project";
 import { current, show, state } from "./state";
 import { limitText, shortCount, since, teamUsage, tokenTotal, when } from "./team";
 import { ask, isRemote, on } from "./transport";
+import { openWizard } from "./wizard";
 
 interface Proj {
   path: string;
@@ -118,6 +119,51 @@ function totals(list: Proj[]) {
     if (now) put(now.tokens, now.cost, now.started, isLive(p.team));
   }
   return out;
+}
+
+/** 최근 7일을 날짜별로 나눈다 (오래된 날부터, 마지막이 오늘). 실행을 시작한 날에 잡는다 */
+function days(list: Proj[]): { at: number; sum: Sum }[] {
+  const dayStart = new Date().setHours(0, 0, 0, 0) / 1000;
+  const out = Array.from({ length: 7 }, (_, i) => ({ at: dayStart - (6 - i) * 86400, sum: zero() }));
+  const put = (tokens: number, cost: number, started: number | null) => {
+    if (!started || started < out[0].at) return;
+    // 서머타임으로 하루 길이가 달라도 맞게, 시작 시각의 자정으로 찾는다
+    const day = new Date(started * 1000).setHours(0, 0, 0, 0) / 1000;
+    const slot = out.find((d) => d.at === day);
+    if (slot) add(slot.sum, tokens, cost);
+  };
+  for (const p of list) {
+    for (const h of p.history) put(h.tokens, h.cost_usd, h.started);
+    const now = currentUse(p);
+    if (now) put(now.tokens, now.cost, now.started);
+  }
+  return out;
+}
+
+function dayBars(list: Proj[]): HTMLElement[] {
+  const data = days(list);
+  const max = Math.max(...data.map((d) => d.sum.tokens));
+  if (!max) return [];
+  const week = ["일", "월", "화", "수", "목", "금", "토"];
+  return data.map((d, i) => {
+    const date = new Date(d.at * 1000);
+    const today = i === data.length - 1;
+    const label = `${date.getMonth() + 1}월 ${date.getDate()}일 (${week[date.getDay()]})`;
+    const text = d.sum.tokens ? `토큰 ${shortCount(d.sum.tokens)} · ${money(d.sum.cost)} · 실행 ${d.sum.runs}개` : "사용 없음";
+    const bar = el("span", { className: "day-fill" });
+    // 조금이라도 쓴 날은 막대가 보이게 최소 높이를 준다
+    bar.style.height = d.sum.tokens ? `${Math.max(4, Math.round((d.sum.tokens / max) * 100))}%` : "0";
+    const item = el(
+      "div",
+      { className: `day${today ? " today" : ""}`, title: `${label}: ${text}` },
+      el("span", { className: "day-num num" }, d.sum.tokens ? shortCount(d.sum.tokens) : ""),
+      el("span", { className: "day-track" }, bar),
+      el("span", { className: "day-label" }, today ? "오늘" : `${date.getDate()}일`),
+    );
+    item.setAttribute("role", "listitem");
+    item.setAttribute("aria-label", `${label}: ${text}`);
+    return item;
+  });
 }
 
 function stat(label: string, s: Sum, sub: string, strong = false): HTMLElement {
@@ -283,8 +329,9 @@ function rows(): Row[] {
     name: "Claude 토큰",
     level: claude?.saved ? "ok" : "bad",
     label: claude?.saved ? "저장됨" : "없음",
-    detail: claude?.saved ? `${claude.masked ?? ""}${claude.saved_at ? ` · ${when(claude.saved_at)}에 저장` : ""}` : "터미널에서 claude setup-token을 실행해 받은 값을 앱 설정에 붙여 넣으세요.",
-    action: { label: claude?.saved ? "바꾸기" : "토큰 넣기", run: () => show("app") },
+    detail: claude?.saved ? `${claude.masked ?? ""}${claude.saved_at ? ` · ${when(claude.saved_at)}에 저장` : ""}` : "터미널에서 claude setup-token을 실행해 받은 값을 붙여 넣으세요.",
+    // 없을 때는 붙여 넣는 칸을 바로 띄운다 (앱 설정을 찾아가지 않게)
+    action: claude?.saved ? { label: "바꾸기", run: () => show("app") } : { label: "토큰 넣기", run: () => openWizard(2) },
   });
   const r = status.remote;
   out.push({
@@ -379,6 +426,7 @@ function draw() {
   );
   // 한도에 걸려 멈춘 팀이 있으면 언제 풀리는지 알려 준다
   const limited = list.filter((p) => p.team?.limit && !isLive(p.team));
+  $("home-days").replaceChildren(...dayBars(list));
   $("home-limits").replaceChildren(...limited.map((p) => el("p", { className: "msg warn" }, `${baseName(p.path)}: ${limitText(p.team!.limit!, p.team!.ended)}. 풀린 뒤 '이어서 하기'를 누르면 멈춘 곳부터 이어 갑니다.`)));
   $("home-status").replaceChildren(...statusRows.map(statusRow));
   const upd = $("home-updated");
@@ -403,6 +451,8 @@ export function initHome() {
   refresh.addEventListener("click", () => busy(refresh, renderHome));
   $("side-usage").addEventListener("click", () => show("home"));
   document.addEventListener("tabs-rendered", drawDots);
+  // 마법사에서 토큰을 넣거나 닫으면 준비 안내를 다시 읽는다
+  document.addEventListener("setup-changed", () => void renderHome());
 
   // 팀이 일하는 동안: 상태가 바뀔 때마다 사용량과 카드가 저절로 바뀐다
   let queued = false;

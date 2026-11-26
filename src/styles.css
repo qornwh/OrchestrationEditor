@@ -1118,3 +1118,14 @@ label.check input, .mode-card input { flex: none; width: 16px; height: 16px; mar
   body.remote .home-proj { padding: 12px; }
   body.remote .hp-actions button { padding: 9px 14px; }
 }
+
+/* 현황: 최근 7일 날짜별 토큰 (막대 높이는 그 주에서 가장 많이 쓴 날 기준) */
+.day-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; align-items: end; }
+.day-bars:empty { display: none; }
+.day { display: grid; gap: 3px; justify-items: center; min-width: 0; }
+.day-num { font-size: 11px; color: var(--muted); min-height: 15px; white-space: nowrap; }
+.day-track { display: flex; align-items: flex-end; width: 100%; max-width: 44px; height: 64px; border-bottom: 1px solid var(--line); }
+.day-fill { display: block; width: 100%; background: var(--muted); opacity: 0.55; border-radius: 3px 3px 0 0; }
+.day.today .day-fill { background: var(--accent); opacity: 1; }
+.day-label { font-size: 11.5px; color: var(--muted); }
+.day.today .day-label { color: var(--fg); font-weight: 600; }

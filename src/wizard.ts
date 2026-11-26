@@ -37,11 +37,14 @@ async function finish() {
   state.app.setup_done = true;
   state.app = await api.appSettingsSave(state.app);
   $("wizard").hidden = true;
+  // 현황의 준비 안내와 왼쪽 아래 상태가 바로 바뀌게 알린다
+  document.dispatchEvent(new CustomEvent("setup-changed"));
 }
 
-export function openWizard() {
+/** 마법사를 연다. 현황의 준비 안내에서는 빠진 단계(1 Docker, 2 토큰, 3 프로젝트)로 바로 간다 */
+export function openWizard(step = 1) {
   $("wizard").hidden = false;
-  go(1);
+  go(step);
 }
 
 export function initWizard() {
@@ -58,7 +61,9 @@ export function initWizard() {
         const info = await api.credentialsSave("claude", $<HTMLInputElement>("wiz-token").value);
         $<HTMLInputElement>("wiz-token").value = "";
         setMsg("wiz-token-msg", `저장했습니다 (${info.masked})`, "ok");
-        go(3);
+        // 이미 프로젝트를 열어 둔 사람(현황에서 토큰만 넣으러 온 경우)은 여기서 끝낸다
+        if (state.project) await finish();
+        else go(3);
       } catch (e) {
         setMsg("wiz-token-msg", errorText(e), "error");
       }
@@ -77,5 +82,13 @@ export function initWizard() {
       }
     }),
   );
-  $("wiz-later").addEventListener("click", () => void finish());
+  // 건너뛴 사람은 무엇이 남았는지 볼 수 있게 현황으로 보낸다
+  $("wiz-later").addEventListener("click", () => void finish().then(() => show("home")));
+  // 처음 설정을 이미 끝낸 사람이 다시 연 마법사는 Esc로 닫는다
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("wizard").hidden && state.app?.setup_done) {
+      $("wizard").hidden = true;
+      document.dispatchEvent(new CustomEvent("setup-changed"));
+    }
+  });
 }

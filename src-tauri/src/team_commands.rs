@@ -250,8 +250,10 @@ pub async fn team_start(app: AppHandle, state: State<'_, AppState>, project: Str
     if busy(&h.snapshot()) {
         return Err(RunError::Invalid("팀이 이미 일하는 중입니다".into()).into());
     }
-    engine::load_settings(&dir)?;
     let docker = check_ready(&state).await?;
+    // 처음 쓰는 프로젝트: 설정 초안과 기본 실행 환경을 대신 만들어 바로 시작하게 한다
+    engine::ensure_project_files(&dir)?;
+    engine::load_settings(&dir)?;
 
     // 지난 실행의 컨테이너와 세션을 정리하고, 프로젝트를 팀 작업본으로 새로 복사한다
     remove_team_containers(&docker, &dir, false).await;

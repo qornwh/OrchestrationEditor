@@ -66,6 +66,13 @@
           <!-- 지난 실행을 보는 중일 때 맨 위 안내 (읽기 전용) -->
           <div id="team-history-bar" class="history-bar" hidden></div>
 
+          <!-- 0. 연 프로젝트가 없을 때 -->
+          <div id="team-empty" class="panel roomy empty-state" hidden>
+            <h2>먼저 프로젝트 폴더를 여세요</h2>
+            <p class="muted">팀은 프로젝트 폴더 하나를 맡아 일합니다. 코드가 든 폴더나 새로 만들 빈 폴더를 고르면, 여기서 바로 목표를 적어 맡길 수 있습니다.</p>
+            <div><button id="team-empty-open" type="button" class="primary">프로젝트 폴더 열기</button></div>
+          </div>
+
           <!-- 1. 목표 -->
           <div id="team-goal-panel" class="panel roomy">
             <p class="remote-only muted">지금 돌고 있는 팀이 없습니다. 새 목표는 PC에서 맡겨 주세요.</p>
@@ -291,6 +298,13 @@
               <span class="muted small">팀이 일하는 동안 저절로 바뀝니다</span>
             </div>
             <div id="home-projects" class="home-projects"></div>
+          </div>
+          <div id="home-recent-panel" class="panel" hidden>
+            <div class="panel-head">
+              <h2>최근 실행</h2>
+              <span class="muted small">누르면 그 실행의 대화와 팀원 기록을 다시 봅니다</span>
+            </div>
+            <div id="home-recent" class="history-list"></div>
           </div>
           <div class="app-cols">
             <div class="panel">

@@ -53,13 +53,8 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
     if p.project.name.trim().is_empty() {
         block("project.name", "프로젝트 이름이 비어 있습니다".into());
     }
-    // 작업 컨테이너 이미지는 이 설계도로만 만든다. 없으면 실행이 시작하자마자 멈추므로 미리 막는다.
-    if !ctx.has_dockerfile {
-        block(
-            "environment.dockerfile",
-            "실행 환경 설계도(.orchestration/environment/Dockerfile)가 없습니다. 프로젝트 언어에 맞는 Dockerfile을 만드세요".into(),
-        );
-    }
+    // 작업 컨테이너 이미지는 이 설계도로만 만든다. 없으면 팀을 시작할 때 기본 설계도를 만든다 (engine::ensure_project_files)
+    let no_dockerfile = !ctx.has_dockerfile;
     match parse_memory(&p.environment.memory) {
         Some(b) if b >= 64 * 1024 * 1024 => {}
         _ => block("environment.memory", format!("메모리 값이 올바르지 않습니다: {:?} (예: 4GiB, 64MiB 이상)", p.environment.memory)),
@@ -93,6 +88,12 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
     }
     if !p.policy.protected.iter().any(|x| x == ALWAYS_PROTECTED) {
         warn("policy.protected", format!("{ALWAYS_PROTECTED}가 보호 경로에 없습니다. 저장하면 자동으로 추가됩니다"));
+    }
+    if no_dockerfile {
+        warn(
+            "environment.dockerfile",
+            "실행 환경 설계도(.orchestration/environment/Dockerfile)가 없습니다. 팀을 시작하면 프로젝트 언어에 맞는 기본 설계도를 만들어 드립니다".into(),
+        );
     }
     if !p.environment.image.trim().is_empty() {
         warn(
@@ -173,8 +174,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_dockerfile_blocks() {
-        assert_eq!(blocks(&run_with(&ready(), true, true, false)), ["environment.dockerfile"]);
+    fn missing_dockerfile_only_warns() {
+        // 없으면 팀을 시작할 때 기본 설계도를 만든다. 막지 않고 알리기만 한다
+        let issues = run_with(&ready(), true, true, false);
+        assert!(blocks(&issues).is_empty(), "{issues:?}");
+        assert!(issues.iter().any(|i| i.field == "environment.dockerfile" && i.level == Level::Warn));
     }
 
     #[test]
@@ -215,7 +219,8 @@ mod tests {
     fn blocks_come_first() {
         let mut p = ready();
         p.meta.unconfirmed = vec!["environment.network".into()];
-        let issues = run_with(&p, true, true, false);
+        let issues = run_with(&p, false, true, false);
         assert_eq!(issues[0].level, Level::Block);
+        assert!(issues.len() > 1 && issues[1..].iter().all(|i| i.level == Level::Warn), "{issues:?}");
     }
 }

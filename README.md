@@ -111,6 +111,8 @@ OrchestrationEditor는 이 셋을 이렇게 다룹니다.
 
 팀은 프로젝트의 `.orchestration/environment/Dockerfile`로 만든 이미지 안에서 일합니다.
 
+이 파일이 없으면 팀을 처음 시작할 때 앱이 프로젝트 언어(Node.js · Rust · Python · Go · .NET · Java, 못 알아보면 범용)에 맞는 기본 설계도를 만들어 줍니다. 저장한 적 없는 프로젝트 설정 초안도 그때 함께 저장합니다. 다른 도구가 필요하면 만들어진 파일을 고치거나, 아래 조건에 맞춰 직접 씁니다.
+
 **필수 조건**
 - 실행 사용자는 **UID 1000**이어야 합니다.
 - `/workspace`와 `/home/agent`는 **UID 1000 소유**여야 합니다. 컨테이너는 모든 권한을 뺀 상태로 돌아서, 시작한 뒤에는 소유자를 바꿀 수 없습니다.
@@ -119,13 +121,21 @@ OrchestrationEditor는 이 셋을 이렇게 다룹니다.
 예시 (Rust 프로젝트):
 
 ```dockerfile
+FROM node:22-slim AS node
+
 FROM rust:1-bookworm
 
 ARG CLAUDE_CODE_VERSION=2.1.319
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates nodejs npm ripgrep \
+ && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep \
  && rm -rf /var/lib/apt/lists/*
+
+# Node.js는 Claude Code CLI를 돌리는 데 씁니다. apt의 npm은 패키지 수백 개를 끌고 와 빌드가 매우 느려서, 공식 node 이미지에서 복사합니다
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 RUN rustup component add clippy rustfmt
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force

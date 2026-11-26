@@ -16,6 +16,7 @@ import { $, busy, el } from "./dom";
 import { drawFlow } from "./flow";
 import { current, state } from "./state";
 import { ask, isRemote, notify, on } from "./transport";
+import { openWizard } from "./wizard";
 
 /** 리더 이름 (Rust team::protocol::LEADER와 같아야 한다). 리더는 항상 있는 고정 역할이다. */
 const LEADER = "리더";
@@ -232,6 +233,14 @@ function message(text: string | null) {
   m.className = `msg ${text ? "error" : ""}`;
 }
 
+/** 리더의 Claude가 오류로 끝난 실행인지. 그렇다면 토큰이 거부된 것인지도 알려 준다 (한도·중지는 따로 다룬다) */
+export function crashOf(t: TeamState | null): { badToken: boolean } | null {
+  if (!t || t.limit || t.stopped || (t.phase !== "review" && t.phase !== "applied")) return null;
+  const last = t.messages[t.messages.length - 1]?.text ?? "";
+  if (!last.includes("오류로 끝났습니다")) return null;
+  return { badToken: /401|authenticate|OAuth/i.test(last) };
+}
+
 export function since(start: number | null, end: number | null) {
   if (!start) return "";
   const sec = Math.max(0, (end ?? Date.now() / 1000) - start);
@@ -306,8 +315,13 @@ function seatsText(t?: TeamSeats): string {
 
 export async function renderTeam() {
   const path = projectPath();
+  $("team-empty").hidden = !!path;
   if (!path) {
-    message("먼저 왼쪽에서 프로젝트를 여세요.");
+    // 연 프로젝트가 없으면 목표 칸 대신 폴더를 열라는 안내만 보여 준다
+    team = null;
+    viewing = null;
+    message(null);
+    for (const id of ["team-goal-panel", "team-board", "team-review", "team-history", "team-history-bar"]) $(id).hidden = true;
     return;
   }
   try {
@@ -704,7 +718,7 @@ async function drawHistory() {
       "button",
       { type: "button", className: "history-item" },
       el("div", { className: "hi-top" }, el("strong", {}, when(it.started)), el("span", { className: `hi-badge${it.limit ? " warn" : ""}` }, badge)),
-      el("div", { className: "hi-goal" }, it.goal),
+      el("div", { className: "hi-goal hi-clamp", title: it.goal }, it.goal),
       el("div", { className: "muted small" }, `${it.rounds}라운드 · 팀원 ${it.members.length}명${who} · 메시지 ${it.messages}개${used}`),
     );
     b.addEventListener("click", () => busy(b, () => openHistory(it)));
@@ -716,7 +730,8 @@ async function drawHistory() {
   );
 }
 
-async function openHistory(it: HistoryItem) {
+/** 지난 실행 하나를 읽기 전용으로 연다 (현황의 최근 실행에서도 부른다) */
+export async function openHistory(it: Pick<HistoryItem, "id" | "started">) {
   const path = projectPath();
   if (!path) return;
   try {
@@ -843,14 +858,32 @@ async function drawReview() {
   const discard = el("button", { type: "button", textContent: "반영하지 않고 처음으로" });
   discard.addEventListener("click", () => void reset());
   if (team.limit) apply.className = "";
+  // 리더가 오류로 끝난 실행은 "마쳤습니다"가 아니다. 토큰이 거부된 경우는 바로 다시 넣게 한다
+  const crash = crashOf(team);
+  const crashed = !!crash;
+  const badToken = !!crash?.badToken;
+  let crashNote: HTMLElement | null = null;
+  if (crashed) {
+    const fix = el("button", { type: "button", className: "primary", textContent: "토큰 다시 넣기" });
+    fix.addEventListener("click", () => openWizard(2));
+    crashNote = el(
+      "p",
+      { className: "msg error" },
+      badToken
+        ? "Claude 토큰이 거부됐습니다. 만료됐거나 잘못 붙여 넣은 값입니다. 토큰을 다시 넣은 뒤 '이어서 하기'를 누르세요. "
+        : "리더가 오류로 멈췄습니다. 이유는 대화의 마지막 줄에 있습니다. '이어서 하기'로 다시 시도할 수 있습니다.",
+      badToken && !isRemote ? fix : null,
+    );
+  }
   panel.replaceChildren(
     el(
       "div",
       { className: "panel-title" },
-      el("h2", {}, team.limit ? "사용량 한도로 멈췄습니다" : team.stopped ? "중지했습니다" : "팀이 일을 마쳤습니다"),
+      el("h2", {}, team.limit ? "사용량 한도로 멈췄습니다" : team.stopped ? "중지했습니다" : crashed ? "오류로 멈췄습니다" : "팀이 일을 마쳤습니다"),
       el("span", { className: "muted small" }, `라운드 ${Math.min(team.round, team.max_rounds)} / ${team.max_rounds} · 바뀐 파일 ${team.review.length}개`),
     ),
     ...(limitNote ? [limitNote] : []),
+    ...(crashNote ? [crashNote] : []),
     el(
       "p",
       { className: "muted" },
@@ -936,7 +969,7 @@ async function resume() {
   if (!path) return;
   const input = $<HTMLTextAreaElement>("team-say");
   const note = input.value.trim();
-  if (!(await dockerOn())) return;
+  if (!(await tokenOn()) || !(await dockerOn())) return;
   // 실패하면(예: Docker가 켜지지 않음) 적은 말과 붙인 파일을 그대로 둔다
   if (await withState(api.teamResume(path, note || null, attached), true)) clearSay();
 }
@@ -952,6 +985,20 @@ async function dockerOn(): Promise<boolean> {
     okLabel: "켜고 시작",
     cancelLabel: "취소",
   });
+}
+
+const NO_TOKEN = "Claude 토큰이 없어 시작하지 못했습니다. 토큰을 저장한 뒤 다시 눌러 주세요. 적어 둔 내용은 그대로 있습니다.";
+
+/** 토큰이 없으면 시작하기 전에 붙여 넣는 칸을 바로 띄운다 (실패한 뒤 앱 설정을 찾아가지 않게) */
+async function tokenOn(): Promise<boolean> {
+  if (isRemote) return true;
+  const creds = await api.credentialsList().catch(() => null);
+  // 목록을 못 읽었으면 막지 않는다. 시작할 때 백엔드가 다시 확인한다
+  if (!creds || creds.items.some((c) => c.provider === "claude" && c.saved)) return true;
+  lastError = NO_TOKEN;
+  draw();
+  openWizard(2);
+  return false;
 }
 
 function clearSay() {
@@ -999,6 +1046,7 @@ export function fillGoal(text: string) {
 }
 
 export function initTeam() {
+  $("team-empty-open").addEventListener("click", () => openWizard(3));
   document.querySelectorAll<HTMLButtonElement>("[data-goal-example]").forEach((b) => b.addEventListener("click", () => fillGoal(b.title)));
 
   const start = $<HTMLButtonElement>("team-start");
@@ -1012,12 +1060,14 @@ export function initTeam() {
         lastError = "무엇을 할지 한 줄 적어 주세요";
         return draw();
       }
-      if (!(await dockerOn())) return;
+      if (!(await tokenOn()) || !(await dockerOn())) return;
       logs.clear();
       focused = null;
       if (await withState(api.teamStart(path, goal, attached), true)) {
         attached = [];
         drawAttached();
+        // 처음 시작한 프로젝트면 앱이 설정 초안과 기본 실행 환경을 만들었다: "초안" 표시를 지운다
+        if (state.project && !state.project.saved) document.dispatchEvent(new CustomEvent("project-files-made"));
       }
     }),
   );
@@ -1113,6 +1163,15 @@ export function initTeam() {
     if (current !== "run" || !projectPath()) return;
     void renderTeam();
     if (focused && !viewing) void loadLog(focused);
+  });
+  // 마법사에서 토큰을 저장하고 돌아오면 "토큰이 없어" 안내를 지운다
+  document.addEventListener("setup-changed", () => {
+    if (lastError !== NO_TOKEN) return;
+    void api.credentialsList().then((c) => {
+      if (!c.items.some((i) => i.provider === "claude" && i.saved)) return;
+      lastError = null;
+      if (current === "run") draw();
+    }, () => undefined);
   });
   document.addEventListener("project-changed", () => {
     logs.clear();

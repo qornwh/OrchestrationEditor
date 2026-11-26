@@ -15,6 +15,12 @@ function go(n: number) {
     d.className = `dot ${i < n ? "done" : i === n ? "now" : ""}`;
   });
   if (n === 1) void checkDocker();
+  // 다시 연 마법사는 한 단계만 고치러 온 것이다: 건너뛰기 대신 닫기, 프로젝트가 있으면 저장하고 끝
+  const again = reopened();
+  $("wiz-title").textContent = again ? "준비 마저 하기" : "시작하기";
+  $("wiz-skip-2").textContent = again ? "닫기" : "나중에";
+  $("wiz-later").textContent = again ? "닫기" : "나중에";
+  $("wiz-token-save").textContent = again && state.project ? "저장" : "저장하고 다음";
 }
 
 async function checkDocker() {
@@ -47,11 +53,19 @@ export function openWizard(step = 1) {
   go(step);
 }
 
+/** 처음 설정을 끝낸 뒤 다시 연 마법사인지 */
+const reopened = () => !!state.app?.setup_done;
+
+function close() {
+  $("wizard").hidden = true;
+  document.dispatchEvent(new CustomEvent("setup-changed"));
+}
+
 export function initWizard() {
   $("wiz-recheck").addEventListener("click", () => void checkDocker());
   $("wiz-next-1").addEventListener("click", () => go(2));
   $("wiz-back-2").addEventListener("click", () => go(1));
-  $("wiz-skip-2").addEventListener("click", () => go(3));
+  $("wiz-skip-2").addEventListener("click", () => (reopened() ? close() : go(3)));
   $("wiz-back-3").addEventListener("click", () => go(2));
 
   const saveToken = $<HTMLButtonElement>("wiz-token-save");
@@ -83,12 +97,9 @@ export function initWizard() {
     }),
   );
   // 건너뛴 사람은 무엇이 남았는지 볼 수 있게 현황으로 보낸다
-  $("wiz-later").addEventListener("click", () => void finish().then(() => show("home")));
+  $("wiz-later").addEventListener("click", () => (reopened() ? close() : void finish().then(() => show("home"))));
   // 처음 설정을 이미 끝낸 사람이 다시 연 마법사는 Esc로 닫는다
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("wizard").hidden && state.app?.setup_done) {
-      $("wizard").hidden = true;
-      document.dispatchEvent(new CustomEvent("setup-changed"));
-    }
+    if (e.key === "Escape" && !$("wizard").hidden && reopened()) close();
   });
 }

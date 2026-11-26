@@ -30,6 +30,82 @@ pub fn has_dockerfile(project_dir: &Path) -> bool {
     env_dir(project_dir).join("Dockerfile").is_file()
 }
 
+/// 기본 설계도에 넣는 Claude Code CLI 버전 (README의 예시와 같은 값)
+const STARTER_CLAUDE_CODE_VERSION: &str = "2.1.319";
+
+/// 설계도가 없는 프로젝트에 앱이 만들어 주는 기본 Dockerfile.
+/// 앱 규칙(실행 사용자 UID 1000, /workspace·/home/agent 소유, Claude Code CLI)을 채운다.
+/// `base`는 apt를 쓰는 기반 이미지여야 한다 (감지 규칙이 권하는 이미지는 모두 Debian·Ubuntu 계열).
+pub fn starter_dockerfile(base: &str) -> String {
+    // rust 이미지의 CARGO_HOME(/usr/local/cargo)은 root 소유라 UID 1000이 크레이트를 받지 못한다
+    let rust = base.starts_with("rust:") || base == "rust";
+    let extra_run = if rust { "RUN rustup component add clippy rustfmt\n" } else { "" };
+    // maven 이미지는 MAVEN_CONFIG=/root/.m2라서 UID 1000으로 돌면 시작할 때마다 쓰기 실패 경고가 난다
+    let maven = base.starts_with("maven:") || base == "maven";
+    let extra_env = if rust {
+        "ENV CARGO_HOME=/home/agent/.cargo PATH=/usr/local/cargo/bin:/home/agent/.cargo/bin:$PATH\n"
+    } else if maven {
+        "ENV MAVEN_CONFIG=/home/agent/.m2\n"
+    } else {
+        ""
+    };
+    // Claude Code CLI를 돌릴 Node.js가 없는 기반 이미지는 공식 node 이미지에서 복사해 온다.
+    // apt의 npm은 패키지 수백 개를 끌고 와서 첫 빌드가 10분 넘게 걸린다
+    let has_node = base.starts_with("node:") || base == "node";
+    let node_stage = if has_node { "" } else { "FROM node:22-slim AS node\n\n" };
+    let node_copy = if has_node {
+        ""
+    } else {
+        r#"# Node.js는 Claude Code CLI를 돌리는 데 쓴다 (공식 node 이미지에서 복사)
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+"#
+    };
+    format!(
+        r#"# OrchestrationEditor가 만든 기본 실행 환경입니다. 팀이 이 이미지 안에서 일합니다.
+# 필요한 도구가 더 있으면 고쳐 쓰세요. 고치면 다음 실행 때 이미지를 다시 만듭니다.
+{node_stage}FROM {base}
+
+ARG CLAUDE_CODE_VERSION={STARTER_CLAUDE_CODE_VERSION}
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+
+{node_copy}{extra_run}RUN npm install -g @anthropic-ai/claude-code@${{CLAUDE_CODE_VERSION}} && npm cache clean --force
+
+# 실행 사용자 UID 1000, /workspace와 /home/agent는 UID 1000 소유 (앱 규칙).
+# 기반 이미지에 UID 1000 사용자가 이미 있으면(node, ubuntu) 지우고 다시 만든다
+RUN set -eu; \
+    old="$(getent passwd 1000 | cut -d: -f1)"; \
+    if [ -n "$old" ]; then userdel "$old"; fi; \
+    oldg="$(getent group 1000 | cut -d: -f1)"; \
+    if [ -n "$oldg" ]; then groupdel "$oldg"; fi; \
+    groupadd --gid 1000 agent; \
+    useradd --uid 1000 --gid 1000 --home-dir /home/agent --create-home --shell /bin/bash agent; \
+    mkdir -p /workspace; \
+    chown 1000:1000 /workspace /home/agent
+
+{extra_env}ENV DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+"#
+    )
+}
+
+/// 설계도가 없을 때만 기본 설계도를 쓴다. 새로 썼으면 true (있는 파일은 건드리지 않는다)
+pub fn write_starter(project_dir: &Path, base: &str) -> std::io::Result<bool> {
+    if has_dockerfile(project_dir) {
+        return Ok(false);
+    }
+    let dir = env_dir(project_dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("Dockerfile"), starter_dockerfile(base))?;
+    Ok(true)
+}
+
 /// 환경 폴더의 모든 파일(상대 경로 + 내용)로 sha256을 만들어 앞 12자리를 쓴다.
 pub fn context_hash(project_dir: &Path) -> std::io::Result<String> {
     let dir = env_dir(project_dir);
@@ -401,6 +477,34 @@ mod tests {
     }
 
     #[test]
+    fn starter_follows_app_rules_and_never_overwrites() {
+        let node = starter_dockerfile("node:22");
+        assert!(node.starts_with("# ") && node.contains("
+FROM node:22
+"), "{node}");
+        for must in ["@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}", "useradd --uid 1000", "chown 1000:1000 /workspace /home/agent", "userdel"] {
+            assert!(node.contains(must), "{must} 없음:
+{node}");
+        }
+        assert!(!node.contains("CARGO_HOME"));
+        assert!(!node.contains("COPY --from=node"), "node 기반은 Node.js를 따로 가져오지 않는다");
+        let rust = starter_dockerfile("rust:1");
+        assert!(rust.contains("CARGO_HOME=/home/agent/.cargo") && rust.contains("rustup component add"), "{rust}");
+        assert!(rust.contains("COPY --from=node /usr/local/bin/node") && !rust.contains("nodejs npm"), "{rust}");
+        assert_eq!(base_images(&rust), ["node:22-slim", "rust:1"]);
+        assert!(starter_dockerfile("maven:3-eclipse-temurin-21").contains("ENV MAVEN_CONFIG=/home/agent/.m2\n"));
+
+        let d = tempfile::tempdir().unwrap();
+        assert!(write_starter(d.path(), "node:22").unwrap());
+        assert!(has_dockerfile(d.path()));
+        fs::write(env_dir(d.path()).join("Dockerfile"), "FROM mine
+").unwrap();
+        assert!(!write_starter(d.path(), "node:22").unwrap());
+        assert_eq!(fs::read_to_string(env_dir(d.path()).join("Dockerfile")).unwrap(), "FROM mine
+");
+    }
+
+    #[test]
     fn snapshot_name_is_filesystem_safe() {
         let p = snapshot_file(Path::new("snaps"), "oe-env-decompiler:0123456789ab");
         assert_eq!(p, Path::new("snaps").join("oe-env-decompiler_0123456789ab.tar"));
@@ -417,5 +521,4 @@ mod tests {
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
             .collect();
         assert!(names.iter().any(|n| n.trim_start_matches("./") == "Dockerfile"), "{names:?}");
-    }
-}
+    }}

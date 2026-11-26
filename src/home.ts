@@ -13,7 +13,7 @@ import { $, busy, el, formatBytes } from "./dom";
 import { refreshEngine } from "./engine";
 import { openProject } from "./project";
 import { current, show, state } from "./state";
-import { limitText, shortCount, since, teamUsage, tokenTotal, when } from "./team";
+import { crashOf, limitText, openHistory, shortCount, since, teamUsage, tokenTotal, when } from "./team";
 import { ask, isRemote, on } from "./transport";
 import { openWizard } from "./wizard";
 
@@ -190,7 +190,9 @@ function phaseOf(t: TeamState | null): [string, string, string] {
   if (t.limit) return ["한도로 멈춤", "pill-unknown", limitText(t.limit, t.ended)];
   if (t.phase === "applied") return ["반영함", "pill-ok", `${t.applied.length}개 파일을 프로젝트에 반영했습니다`];
   if (t.stopped) return ["중지됨", "pill-muted", `바뀐 파일 ${t.review.length}개 · 확인을 기다립니다`];
-  return ["확인 대기", "pill-unknown", `팀이 일을 마쳤습니다 · 바뀐 파일 ${t.review.length}개를 확인하세요`];
+  const crash = crashOf(t);
+  if (crash) return ["오류로 멈춤", "pill-bad", crash.badToken ? "Claude 토큰이 거부됐습니다 · 토큰을 다시 넣고 이어서 하세요" : "리더가 오류로 멈췄습니다 · 실행 탭에서 이유를 보고 이어서 할 수 있습니다"];
+  return ["확인 대기", "pill-unknown", t.review.length ? `팀이 일을 마쳤습니다 · 바뀐 파일 ${t.review.length}개를 확인하세요` : "팀이 일을 마쳤습니다 · 바뀐 파일은 없습니다"];
 }
 
 /** 빌드 한 줄: 팀이 빌드 방법을 적었는지, 이 PC에서 돌려 봤는지 */
@@ -207,6 +209,32 @@ function buildLine(t: TeamState | null): [string, string] {
 async function openRun(path: string) {
   if (key(state.project?.path ?? "") !== key(path)) await openProject(path);
   show("run");
+}
+
+/** 열린 프로젝트를 통틀어 가장 최근에 끝난 실행 몇 개. 누르면 실행 탭에서 그 실행을 읽기 전용으로 연다 */
+function recentRuns(list: Proj[]): HTMLElement[] {
+  return list
+    .flatMap((p) => p.history.map((h) => ({ p, h })))
+    .sort((a, b) => (b.h.started ?? 0) - (a.h.started ?? 0))
+    .slice(0, 5)
+    .map(({ p, h }) => {
+      const badge = h.limit ? "한도로 멈춤" : h.stopped ? "중지됨" : h.applied ? `${h.applied}개 반영` : "끝남";
+      const used = h.tokens ? ` · 토큰 ${shortCount(h.tokens)} · ${money(h.cost_usd)}` : "";
+      const b = el(
+        "button",
+        { type: "button", className: "history-item" },
+        el("div", { className: "hi-top" }, el("strong", {}, `${baseName(p.path)} · ${when(h.started)}`), el("span", { className: `hi-badge${h.limit ? " warn" : ""}` }, badge)),
+        el("div", { className: "hi-goal hi-clamp" }, h.goal),
+        el("div", { className: "muted small num" }, `${h.rounds}라운드 · 팀원 ${h.members.length}명${used}`),
+      );
+      b.addEventListener("click", () =>
+        busy(b, async () => {
+          await openRun(p.path);
+          await openHistory(h);
+        }),
+      );
+      return b;
+    });
 }
 
 function projectCard(p: Proj): HTMLElement {
@@ -342,7 +370,7 @@ function rows(): Row[] {
     action: { label: "설정", run: () => show("app") },
   });
   const s = status.snapshot;
-  if (s) out.push({ name: "환경 스냅샷", level: "ok", label: `${s.count}개`, detail: `${formatBytes(s.bytes) || "0"} · ${s.dir}`, action: { label: "위치 바꾸기", run: () => show("app") } });
+  if (s) out.push({ name: "환경 스냅샷", level: "ok", label: `${s.count}개`, detail: s.count ? `${formatBytes(s.bytes)} · ${s.dir}` : `아직 없음 · ${s.dir}`, action: { label: "위치 바꾸기", run: () => show("app") } });
   out.push({ name: "앱 버전", level: "ok", label: status.version ? `v${status.version}` : "-", detail: "OrchestrationEditor", action: { label: "사용법", run: () => show("help") } });
   return out;
 }
@@ -362,11 +390,12 @@ function readyBanner(list: Row[], projs: Proj[]): HTMLElement {
   const todo: { text: string; label: string; run: () => void }[] = [];
   for (const r of list.filter((x) => x.level === "bad")) todo.push({ text: `${r.name}: ${r.detail}`, label: r.action?.label ?? "", run: () => r.action?.run(el("button")) });
   if (!isRemote && projs.length === 0) todo.push({ text: "프로젝트: 작업할 폴더를 열어 주세요.", label: "폴더 열기", run: () => $("project-add").click() });
+  // 답을 기다리는 팀은 "일하는 중"에 다시 세지 않는다
+  const live = projs.filter((p) => p.team?.phase === "running" && !p.team.pending_setup).length;
+  const waiting = projs.filter((p) => p.team?.phase === "waiting_user" || p.team?.pending_setup).length;
+  const review = projs.filter((p) => p.team?.phase === "review").length;
+  const parts = [live ? `팀 ${live}개가 일하는 중` : "", waiting ? `${waiting}개가 답을 기다림` : "", review ? `${review}개가 결과 확인을 기다림` : ""].filter(Boolean);
   if (todo.length === 0) {
-    const live = projs.filter((p) => isLive(p.team)).length;
-    const waiting = projs.filter((p) => p.team?.phase === "waiting_user" || p.team?.pending_setup).length;
-    const review = projs.filter((p) => p.team?.phase === "review").length;
-    const parts = [live ? `팀 ${live}개가 일하는 중` : "", waiting ? `${waiting}개가 답을 기다림` : "", review ? `${review}개가 결과 확인을 기다림` : ""].filter(Boolean);
     return el("div", { className: `home-banner ${waiting || review ? "warn" : "ok"}` }, el("strong", {}, parts.length ? parts.join(" · ") : "✓ 바로 쓸 수 있습니다"), parts.length ? null : el("span", { className: "muted" }, " 프로젝트를 골라 목표를 적으면 팀이 시작합니다."));
   }
   return el(
@@ -382,6 +411,7 @@ function readyBanner(list: Row[], projs: Proj[]): HTMLElement {
         return el("li", {}, t.text, " ", t.label ? b : null);
       }),
     ),
+    parts.length ? el("p", { className: "home-banner-also" }, parts.join(" · ")) : null,
   );
 }
 
@@ -418,6 +448,9 @@ function draw() {
         [...list].sort((a, b) => Number(isLive(b.team)) - Number(isLive(a.team))).map(projectCard)
       : [el("p", { className: "muted" }, "열린 프로젝트가 없습니다. 왼쪽 + 를 눌러 프로젝트 폴더를 여세요.")]),
   );
+  const recent = recentRuns(list);
+  $("home-recent-panel").hidden = recent.length === 0;
+  $("home-recent").replaceChildren(...recent);
   $("home-usage").replaceChildren(
     stat("지금 도는 팀", sum.live, sum.live.runs ? `${sum.live.runs}개 실행 중` : "실행 중인 팀 없음", sum.live.runs > 0),
     stat("오늘", sum.today, `오늘 시작한 실행 ${sum.today.runs}개`),

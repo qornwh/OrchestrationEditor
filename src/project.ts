@@ -347,7 +347,7 @@ export function renderTabs() {
         el(
           "div",
           { className: "pitem-text" },
-          el("span", { className: "pitem-name" }, baseName(path), unsaved ? el("span", { className: "pitem-dot", title: "저장하지 않은 초안" }, " ●") : null),
+          el("span", { className: "pitem-name" }, baseName(path), unsaved ? el("span", { className: "pitem-draft", title: "프로젝트 설정 초안을 아직 저장하지 않았습니다" }, "초안") : null),
           el("span", { className: "pitem-path" }, path),
         ),
         close,
@@ -457,6 +457,24 @@ export async function openProject(path: string) {
   }
 }
 
+/** 팀을 시작하면서 앱이 설정 초안을 저장했다: 프로젝트를 바꾸지 않고 "초안" 표시와 설정 화면만 새로 읽는다 */
+async function refreshSaved() {
+  const path = state.project?.path;
+  if (!path) return;
+  try {
+    const v = await api.projectOpen(path);
+    if (!samePath(state.project?.path, path)) return;
+    state.project = v;
+    draft = structuredClone(v.settings);
+    $<HTMLTextAreaElement>("project-raw").value = v.raw;
+    renderHeader(v);
+    renderForm();
+    renderTabs();
+  } catch {
+    /* 다음에 프로젝트를 열 때 다시 읽는다 */
+  }
+}
+
 export async function pickProject(): Promise<string | null> {
   const picked = await open({ directory: true, multiple: false, title: "프로젝트 폴더 선택" });
   return typeof picked === "string" ? picked : null;
@@ -497,6 +515,7 @@ export async function focusField(field: string) {
 }
 
 export async function initProject() {
+  document.addEventListener("project-files-made", () => void refreshSaved());
   for (const id of ["project-open-empty", "project-add"]) {
     const b = $<HTMLButtonElement>(id);
     b.addEventListener("click", () =>

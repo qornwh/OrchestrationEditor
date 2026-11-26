@@ -180,9 +180,10 @@ pub async fn preflight_check(state: State<'_, AppState>, path: String) -> CmdRes
         issues.insert(
             0,
             Issue {
-                level: preflight::Level::Block,
+                // 막지 않는다: 팀을 시작하면 초안을 그대로 저장한다 (engine::ensure_project_files)
+                level: preflight::Level::Warn,
                 field: "project.saved".into(),
-                message: "프로젝트 설정이 아직 저장되지 않았습니다. 초안을 확인하고 저장하세요".into(),
+                message: "프로젝트 설정을 아직 저장하지 않았습니다. 그대로 팀을 시작하면 초안대로 저장합니다".into(),
             },
         );
     }

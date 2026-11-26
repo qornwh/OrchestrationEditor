@@ -45,6 +45,19 @@ pub fn task_container_id(plan_file: &str, task_id: &str) -> Result<TaskId, RunEr
     Ok(TaskId::parse(&trimmed)?)
 }
 
+/// 처음 쓰는 프로젝트가 바로 시작할 수 있게 빠진 것을 채운다:
+/// 설정을 저장한 적이 없으면 감지한 초안을 저장하고, 실행 환경 설계도가 없으면 기본 설계도를 만든다.
+/// 이미 있는 파일은 건드리지 않는다.
+pub fn ensure_project_files(dir: &Path) -> Result<(), RunError> {
+    if project::load(dir)?.is_none() {
+        let mut draft = crate::settings::detect::detect(dir).settings;
+        project::save(dir, &mut draft)?;
+    }
+    envimg::write_starter(dir, crate::settings::detect::base_image(dir))
+        .map_err(|e| RunError::Invalid(format!("기본 실행 환경 설계도를 만들지 못했습니다: {e}")))?;
+    Ok(())
+}
+
 pub fn load_settings(dir: &Path) -> Result<ProjectSettings, RunError> {
     project::load(dir)?
         .map(|(s, _)| s)

@@ -49,6 +49,14 @@ fn suggest(names: &[String]) -> Option<Suggestion> {
     }
 }
 
+/// 언어를 알아보지 못했거나 빈 폴더일 때 쓰는 기반 이미지 (git · python3 · gcc · node가 들어 있다)
+const GENERAL_IMAGE: &str = "node:22";
+
+/// 기본 실행 환경 설계도의 FROM에 쓸 이미지: 감지한 언어의 이미지, 못 알아보면 범용 이미지
+pub fn base_image(project_dir: &Path) -> &'static str {
+    suggest(&top_level_names(project_dir)).map(|(_, image, _)| image).unwrap_or(GENERAL_IMAGE)
+}
+
 pub fn detect(project_dir: &Path) -> Detection {
     let mut s = ProjectSettings::default();
     let mut notes = Vec::new();
@@ -68,16 +76,16 @@ pub fn detect(project_dir: &Path) -> Detection {
             s.environment = Environment { network: network.iter().map(|h| h.to_string()).collect(), ..Environment::default() };
             unconfirmed.push("environment.network".into());
             notes.push(format!(
-                "{label} 프로젝트로 보입니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)는 FROM {image}로 시작하면 됩니다"
+                "{label} 프로젝트로 보입니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)가 없으면 팀을 처음 시작할 때 {image} 기반으로 만들어 드립니다"
             ));
             Some(label.to_string())
         }
         None if empty => {
-            notes.push("빈 폴더입니다. 언어를 정하면 실행 환경 설계도(.orchestration/environment/Dockerfile)를 만들어야 합니다".into());
+            notes.push(format!("빈 폴더입니다. 팀을 처음 시작할 때 범용 실행 환경({GENERAL_IMAGE} 기반)을 만들어 드립니다. 다른 언어 도구가 필요하면 .orchestration/environment/Dockerfile을 고치세요"));
             None
         }
         None => {
-            notes.push("언어를 알아볼 파일을 찾지 못했습니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)는 직접 만들어야 합니다".into());
+            notes.push(format!("언어를 알아볼 파일을 찾지 못했습니다. 팀을 처음 시작할 때 범용 실행 환경({GENERAL_IMAGE} 기반)을 만들어 드립니다. 필요한 도구가 있으면 .orchestration/environment/Dockerfile을 고치세요"));
             None
         }
     };
@@ -119,7 +127,8 @@ mod tests {
         for (file, image) in cases {
             let r = detect(dir_with(&[file]).path());
             assert!(r.settings.environment.image.is_empty(), "{file}: 이미지 칸은 채우지 않는다");
-            assert!(r.notes[0].contains(&format!("FROM {image}")), "{file}: {:?}", r.notes);
+            assert!(r.notes[0].contains(&format!("{image} 기반")), "{file}: {:?}", r.notes);
+            assert_eq!(base_image(dir_with(&[file]).path()), image);
             assert!(!r.settings.environment.network.is_empty());
             assert!(!r.empty);
         }

@@ -88,16 +88,27 @@ pub struct TeamSeats {
     pub leader_model: String,
     pub worker_model: String,
     pub reviewer_model: String,
+    /// 팀 전체의 작업 강도 (`claude --effort`: low, medium, high, xhigh, max). 빈 값이면 모델 기본값
+    pub effort: String,
 }
+
+/// `claude --effort`가 받는 값
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 impl Default for TeamSeats {
     /// 기본은 팀 전체 Opus 하나로 통일 (자리별로 따로 바꾸지 않음)
     fn default() -> Self {
-        Self { model: "opus".into(), leader_model: String::new(), worker_model: String::new(), reviewer_model: String::new() }
+        Self { model: "opus".into(), leader_model: String::new(), worker_model: String::new(), reviewer_model: String::new(), effort: String::new() }
     }
 }
 
 impl TeamSeats {
+    /// 작업 강도. 비었거나 모르는 값이면 None (모델 기본값으로 돈다)
+    pub fn effort(&self) -> Option<&str> {
+        let e = self.effort.trim();
+        EFFORTS.contains(&e).then_some(e)
+    }
+
     /// 자리에 맞는 모델: 자리 값 → 팀 공통 값 → 없음(계정 기본). 예전 실행의 역할 이름(developer 등)은 작업자로 본다
     pub fn model_for(&self, seat: &str) -> Option<&str> {
         let own = match seat {
@@ -168,7 +179,7 @@ impl ProjectSettings {
             list.retain(|s| !s.is_empty());
             list.dedup();
         }
-        for m in [&mut self.team.model, &mut self.team.leader_model, &mut self.team.worker_model, &mut self.team.reviewer_model] {
+        for m in [&mut self.team.model, &mut self.team.leader_model, &mut self.team.worker_model, &mut self.team.reviewer_model, &mut self.team.effort] {
             *m = m.trim().to_string();
         }
         // 역할 목록을 없앴으므로 예전 "확인 안 함" 표시도 지운다
@@ -274,6 +285,10 @@ provider = "claude"
         let blank = TeamSeats { model: " ".into(), ..TeamSeats::default() };
         assert_eq!(blank.model_for(LEADER_SEAT), None, "모두 비우면 계정 기본 모델");
         assert!(is_model_name("claude-opus-5-5") && is_model_name("opus[1m]") && !is_model_name("opus; rm -rf /"));
+        assert_eq!(s.team.effort(), None, "작업 강도를 안 적으면 모델 기본값");
+        let high = TeamSeats { effort: " high ".into(), ..TeamSeats::default() };
+        assert_eq!(high.effort(), Some("high"));
+        assert_eq!(TeamSeats { effort: "very".into(), ..TeamSeats::default() }.effort(), None);
         assert_eq!(s.policy.merge, MergeMode::Branch);
         assert!(!s.policy.auto_apply, "자동 반영은 켜야만 동작");
     }

@@ -27,8 +27,14 @@
             <button id="engine-refresh" type="button" class="icon-btn" title="Docker 다시 확인" aria-label="Docker 다시 확인">↻</button>
           </div>
           <span id="engine-detail" class="muted small"></span>
+          <!-- 오늘 쓴 토큰과 지금 도는 팀 수. 어느 화면에서든 보이고, 누르면 현황으로 간다 -->
+          <button id="side-usage" type="button" class="side-usage num" title="사용량 자세히 보기 (현황)"></button>
         </div>
-        <button type="button" class="side-foot" data-nav="app"><span aria-hidden="true">⚙</span> 앱 설정</button>
+        <nav class="side-nav" aria-label="앱 화면">
+          <button type="button" class="side-foot" data-nav="home"><span aria-hidden="true">◔</span> 현황</button>
+          <button type="button" class="side-foot" data-nav="help" title="사용법 (F1)"><span aria-hidden="true">?</span> 사용법</button>
+          <button type="button" class="side-foot" data-nav="app"><span aria-hidden="true">⚙</span> 앱 설정</button>
+        </nav>
       </aside>
 
       <main class="views">
@@ -74,6 +80,15 @@
                 <button id="team-start" type="button" class="primary">팀에게 맡기기</button>
               </div>
             </div>
+            <!-- 처음 쓰는 사람이 목표를 어떻게 적는지 바로 알 수 있게: 누르면 목표 칸에 채워진다 (title이 채울 글) -->
+            <div class="goal-examples">
+              <span class="muted small">예시로 채우기</span>
+              <button type="button" class="chip-btn" data-goal-example title="이 프로젝트의 빌드와 테스트를 돌려 보고, 실패하는 것이 있으면 원인을 찾아 고쳐줘. 무엇을 왜 고쳤는지 끝에 정리해줘">빌드·테스트 고치기</button>
+              <button type="button" class="chip-btn" data-goal-example title="[기능 이름] 기능을 추가해줘.&#10;- 동작: [무엇을 누르면 무엇이 되는지]&#10;- 조건: [지켜야 할 것, 지원할 환경]&#10;- 완료 기준: 빌드와 테스트가 통과하고, 새 기능의 테스트가 있어야 해">기능 추가</button>
+              <button type="button" class="chip-btn" data-goal-example title="[증상]이 생기는 버그를 고쳐줘.&#10;- 재현 방법: [순서]&#10;- 기대한 동작: [어떻게 되어야 하는지]&#10;먼저 재현하는 테스트를 만들고, 고친 뒤 그 테스트가 통과하는지 확인해줘">버그 고치기</button>
+              <button type="button" class="chip-btn" data-goal-example title="이 프로젝트의 코드를 읽고 구조, 빌드 방법, 주요 흐름을 정리한 문서(docs/overview.md)를 만들어줘. 코드는 고치지 마">코드 파악·문서화</button>
+              <button type="button" class="link" data-nav="help">목표 쓰는 법</button>
+            </div>
             <p class="hint">리더가 목표를 보고 필요한 팀원을 투입해 일을 나눕니다. 팀원들은 서로 메시지를 주고받고, 리더는 결과를 보며 다음 일을 정합니다. 진행 중에도 언제든 말을 걸 수 있습니다.</p>
           </div>
 
@@ -81,7 +96,13 @@
           <div id="team-review" class="panel roomy review-panel" hidden></div>
 
           <!-- 3. 팀 대화와 팀원 -->
-          <div id="team-board" class="team-board" hidden>
+          <div id="team-board" class="team-board" data-pane="chat" hidden>
+            <!-- 좁은 화면(폰)에서만 보인다: 대화 · 팀원 · 흐름을 한 번에 하나씩 화면 가득 보여 준다 -->
+            <div id="team-panes" class="pane-tabs" role="tablist" aria-label="팀 화면">
+              <button type="button" role="tab" data-pane="chat">대화</button>
+              <button type="button" role="tab" data-pane="team">팀원</button>
+              <button type="button" role="tab" data-pane="flow">흐름</button>
+            </div>
             <div class="team-main">
             <div class="team-chat">
               <div class="chat-head">
@@ -108,8 +129,10 @@
                 <div id="team-status" class="status-line"></div>
                 <button id="team-stop" type="button" class="danger">중지</button>
               </div>
-              <div id="team-members" class="members"></div>
-              <div id="team-agent-log" class="agent-log" hidden></div>
+              <div class="team-people">
+                <div id="team-members" class="members"></div>
+                <div id="team-agent-log" class="agent-log" hidden></div>
+              </div>
             </aside>
           </div>
 
@@ -250,6 +273,54 @@
               <pre id="exec-output" class="output" aria-live="polite">실행 결과가 여기에 표시됩니다.</pre>
             </div>
           </details>
+        </section>
+
+        <!-- 현황: 앱 상태 · 사용량 · 프로젝트별 팀과 빌드를 한 화면에서 본다 (내용은 home.ts가 그린다) -->
+        <section data-view="home" aria-labelledby="home-title" hidden>
+          <div class="view-head">
+            <h1 id="home-title">현황</h1>
+            <div class="head-actions">
+              <span id="home-updated" class="muted small num"></span>
+              <button id="home-refresh" type="button">새로고침</button>
+            </div>
+          </div>
+          <div id="home-ready" class="home-ready"></div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>프로젝트</h2>
+              <span class="muted small">팀이 일하는 동안 저절로 바뀝니다</span>
+            </div>
+            <div id="home-projects" class="home-projects"></div>
+          </div>
+          <div class="app-cols">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>사용량</h2>
+                <span class="muted small">열려 있는 프로젝트 기준</span>
+              </div>
+              <div id="home-usage" class="stat-grid"></div>
+              <div id="home-limits"></div>
+              <p class="hint">비용은 API 요금으로 환산한 값입니다. 구독 계정(Pro · Max)이면 실제로 청구되는 금액이 아니고, 얼마나 썼는지 가늠하는 용도입니다. 기간은 실행을 시작한 날짜로 나눕니다.</p>
+            </div>
+            <div class="panel">
+              <div class="panel-head"><h2>앱 상태</h2></div>
+              <div id="home-status" class="status-rows"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 사용법 (내용은 help.ts가 그린다) -->
+        <section data-view="help" aria-labelledby="help-title" hidden>
+          <div class="view-head">
+            <h1 id="help-title">사용법</h1>
+            <div class="head-actions">
+              <input id="help-search" type="search" placeholder="사용법에서 찾기 (예: 한도, 빌드, 토큰)" autocomplete="off" aria-label="사용법에서 찾기" />
+            </div>
+          </div>
+          <div class="help">
+            <nav id="help-toc" class="help-toc" aria-label="사용법 목차"></nav>
+            <div id="help-body" class="help-body"></div>
+          </div>
         </section>
 
         <!-- 앱 설정 -->

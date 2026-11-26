@@ -110,6 +110,8 @@ export interface TeamSeats {
   leader_model: string;
   worker_model: string;
   reviewer_model: string;
+  /** 작업 강도 (low, medium, high, xhigh, max). 빈 값이면 모델 기본값 */
+  effort: string;
 }
 
 /** 팀의 고정 자리. 지식 문서의 "받을 자리"에도 이 값을 쓴다 */

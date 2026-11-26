@@ -1,0 +1,427 @@
+// 현황 화면: 앱 상태 · 사용량 · 프로젝트별 팀과 빌드를 한 화면에서 본다.
+//
+// - 맨 위: 바로 쓸 수 있는지, 아니면 무엇을 먼저 해야 하는지
+// - 프로젝트: 열려 있는 프로젝트마다 팀이 지금 무엇을 하는지, 얼마나 썼는지, 빌드가 되는지
+// - 사용량: 지금 도는 팀 · 오늘 · 최근 7일 · 전체 (지난 실행 기록 + 지금 실행)
+// - 앱 상태: Docker, Claude 토큰, 모바일 접속, 스냅샷, 앱 버전
+//
+// 팀 상태는 team-state 이벤트로 받아 저절로 바뀐다. 왼쪽 아래의 사용량 한 줄도 여기서 그린다.
+import { getVersion } from "@tauri-apps/api/app";
+
+import { api, errorText, type CredentialOverview, type EngineStatus, type HistoryItem, type RemoteStatus, type SnapshotLocation, type TeamState } from "./api";
+import { $, busy, el, formatBytes } from "./dom";
+import { refreshEngine } from "./engine";
+import { openProject } from "./project";
+import { current, show, state } from "./state";
+import { limitText, shortCount, since, teamUsage, tokenTotal, when } from "./team";
+import { ask, isRemote, on } from "./transport";
+
+interface Proj {
+  path: string;
+  team: TeamState | null;
+  history: HistoryItem[];
+}
+
+/** 열려 있는 프로젝트의 팀 상태와 지난 실행 (키는 소문자 경로) */
+const projects = new Map<string, Proj>();
+/** 실패 출력을 펼쳐 둔 프로젝트 (다시 그려도 펼친 채로 둔다) */
+const openTails = new Set<string>();
+
+interface Status {
+  engine: EngineStatus | null;
+  creds: CredentialOverview | null;
+  remote: RemoteStatus | null;
+  snapshot: SnapshotLocation | null;
+  version: string;
+}
+const status: Status = { engine: null, creds: null, remote: null, snapshot: null, version: "" };
+let loadedAt = 0;
+let ticker: number | undefined;
+
+const key = (p: string) => p.toLowerCase();
+const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+const isLive = (t: TeamState | null) => !!t && (t.phase === "running" || t.phase === "waiting_user");
+const money = (n: number) => `약 $${n.toFixed(2)}`;
+
+// ---- 불러오기 ----
+
+async function loadProjects() {
+  const paths = state.app?.recent_projects ?? [];
+  const loaded = await Promise.all(
+    paths.map(async (path): Promise<Proj> => {
+      const [team, history] = await Promise.all([api.teamState(path).catch(() => null), api.teamHistory(path).catch(() => [])]);
+      return { path, team, history };
+    }),
+  );
+  projects.clear();
+  for (const p of loaded) projects.set(key(p.path), p);
+}
+
+async function loadStatus() {
+  // 토큰·모바일 접속·스냅샷은 PC에서만 읽을 수 있다
+  const pc = <T>(p: () => Promise<T>) => (isRemote ? Promise.resolve(null) : p().catch(() => null));
+  const [engine, creds, remote, snapshot, version] = await Promise.all([
+    refreshEngine(),
+    pc(api.credentialsList),
+    pc(api.remoteStatus),
+    pc(api.snapshotLocationGet),
+    pc(getVersion),
+  ]);
+  Object.assign(status, { engine, creds, remote, snapshot, version: version ?? "" });
+}
+
+/** 전부 다시 읽고 그린다 */
+export async function renderHome() {
+  // 열린 프로젝트 목록이 바뀌었을 수 있다
+  if (!state.app) state.app = await api.appSettingsGet().catch(() => null);
+  await Promise.all([loadProjects(), loadStatus()]);
+  loadedAt = Date.now();
+  draw();
+}
+
+// ---- 사용량 ----
+
+interface Sum {
+  tokens: number;
+  cost: number;
+  runs: number;
+}
+const zero = (): Sum => ({ tokens: 0, cost: 0, runs: 0 });
+
+function add(s: Sum, tokens: number, cost: number) {
+  s.tokens += tokens;
+  s.cost += cost;
+  s.runs += 1;
+}
+
+/** 한 프로젝트의 지금 실행이 쓴 것 (실행이 없으면 null) */
+function currentUse(p: Proj): { tokens: number; cost: number; started: number } | null {
+  const t = p.team;
+  if (!t || t.phase === "idle" || !t.started) return null;
+  const u = teamUsage(t);
+  return { tokens: tokenTotal(u), cost: u.cost_usd, started: t.started };
+}
+
+function totals(list: Proj[]) {
+  const dayStart = new Date().setHours(0, 0, 0, 0) / 1000;
+  const weekStart = dayStart - 6 * 86400;
+  const out = { live: zero(), today: zero(), week: zero(), all: zero() };
+  const put = (tokens: number, cost: number, started: number | null, live: boolean) => {
+    add(out.all, tokens, cost);
+    if (started && started >= weekStart) add(out.week, tokens, cost);
+    if (started && started >= dayStart) add(out.today, tokens, cost);
+    if (live) add(out.live, tokens, cost);
+  };
+  for (const p of list) {
+    for (const h of p.history) put(h.tokens, h.cost_usd, h.started, false);
+    const now = currentUse(p);
+    if (now) put(now.tokens, now.cost, now.started, isLive(p.team));
+  }
+  return out;
+}
+
+function stat(label: string, s: Sum, sub: string, strong = false): HTMLElement {
+  return el(
+    "div",
+    { className: `stat${strong ? " live" : ""}` },
+    el("span", { className: "muted small" }, label),
+    el("strong", { className: "stat-num num" }, s.tokens ? shortCount(s.tokens) : "0"),
+    el("span", { className: "muted small num" }, s.tokens ? `토큰 · ${money(s.cost)}` : "토큰"),
+    el("span", { className: "muted small" }, sub),
+  );
+}
+
+// ---- 프로젝트 ----
+
+/** 팀이 지금 어떤 상태인지: [알약 글자, 알약 모양, 한 줄 설명] */
+function phaseOf(t: TeamState | null): [string, string, string] {
+  if (!t || t.phase === "idle") return ["쉬는 중", "pill-muted", "맡긴 일이 없습니다"];
+  const working = t.members.filter((m) => m.status === "working").length + (t.leader_working ? 1 : 0);
+  if (t.pending_setup) return ["허용을 기다림", "pill-unknown", "리더가 외부 도구 연결을 요청했습니다"];
+  if (t.phase === "waiting_user") return ["답을 기다림", "pill-unknown", t.question ?? "리더가 질문했습니다"];
+  if (t.phase === "running")
+    return ["일하는 중", "pill-ok", t.preparing ? "실행 환경을 준비하는 중" : `라운드 ${Math.min(t.round, t.max_rounds)} / ${t.max_rounds} · ${working}명 일하는 중 · 팀원 ${t.members.length}명`];
+  if (t.limit) return ["한도로 멈춤", "pill-unknown", limitText(t.limit, t.ended)];
+  if (t.phase === "applied") return ["반영함", "pill-ok", `${t.applied.length}개 파일을 프로젝트에 반영했습니다`];
+  if (t.stopped) return ["중지됨", "pill-muted", `바뀐 파일 ${t.review.length}개 · 확인을 기다립니다`];
+  return ["확인 대기", "pill-unknown", `팀이 일을 마쳤습니다 · 바뀐 파일 ${t.review.length}개를 확인하세요`];
+}
+
+/** 빌드 한 줄: 팀이 빌드 방법을 적었는지, 이 PC에서 돌려 봤는지 */
+function buildLine(t: TeamState | null): [string, string] {
+  if (!t?.build) return ["", "방법이 아직 없습니다 (팀이 일을 끝내면 적습니다)"];
+  const pc = t.pc_check;
+  if (!pc) return ["", `${t.build.command || "(빌드 없음)"} · 이 PC에서 아직 돌려 보지 않음`];
+  if (pc.running) return ["", "이 PC에서 빌드·테스트하는 중…"];
+  const ok = pc.build_ok !== false && pc.test_ok !== false && pc.output_exists !== false;
+  const word = (v: boolean | null) => (v === true ? "성공" : v === false ? "실패" : "안 돌림");
+  return [ok ? "ok-text" : "warn-text", `${ok ? "✓" : "✗"} 이 PC에서 빌드 ${word(pc.build_ok)} · 테스트 ${word(pc.test_ok)}${pc.at ? ` · ${when(pc.at)}` : ""}`];
+}
+
+async function openRun(path: string) {
+  if (key(state.project?.path ?? "") !== key(path)) await openProject(path);
+  show("run");
+}
+
+function projectCard(p: Proj): HTMLElement {
+  const t = p.team;
+  const [label, pill, line] = phaseOf(t);
+  const live = isLive(t);
+  const now = currentUse(p);
+  const past = p.history.reduce((s, h) => ({ tokens: s.tokens + h.tokens, cost: s.cost + h.cost_usd }), { tokens: now?.tokens ?? 0, cost: now?.cost ?? 0 });
+  const [buildClass, buildText] = buildLine(t);
+
+  const open = el("button", { type: "button", className: live || (t && t.phase === "review") ? "primary" : "", textContent: t?.phase === "waiting_user" ? "답하러 가기" : live ? "지켜보기" : t && t.phase !== "idle" ? "결과 보기" : "일 맡기기" });
+  open.addEventListener("click", () => busy(open, () => openRun(p.path)));
+  const actions: HTMLElement[] = [open];
+  // 팀이 멈춰 있고 빌드 방법이 있으면 여기서 바로 PC 빌드를 돌릴 수 있다
+  if (!isRemote && t?.build && !live && (t.build.command || t.build.test)) {
+    const run = el("button", { type: "button", textContent: "이 PC에서 빌드·테스트", disabled: !!t.pc_check?.running });
+    run.addEventListener("click", () =>
+      busy(run, async () => {
+        const pending = t.phase === "review" && t.review.length ? `\n\n아직 반영하지 않은 파일이 ${t.review.length}개 있습니다. 반영하지 않은 변경은 이 PC의 프로젝트 폴더에 없습니다.` : "";
+        const ok = await ask(`팀이 적은 명령을 이 PC의 프로젝트 폴더에서 실행합니다.\n\n${p.path}\n빌드: ${t.build!.command || "(없음)"}\n테스트: ${t.build!.test || "(없음)"}${pending}`, { title: "이 PC에서 빌드·테스트", kind: "warning" });
+        if (!ok) return;
+        try {
+          p.team = await api.teamPcCheck(p.path);
+        } catch (e) {
+          setNote(errorText(e));
+        }
+        draw();
+      }),
+    );
+    actions.push(run);
+  }
+
+  return el(
+    "div",
+    { className: `home-proj${live ? " live" : ""}` },
+    el(
+      "div",
+      { className: "hp-main" },
+      el("div", { className: "hp-top" }, el("strong", {}, baseName(p.path)), el("span", { className: `pill ${pill}` }, label), live && t?.started ? el("span", { className: "muted small num", dataset: { since: String(t.started) } }, since(t.started, null)) : null),
+      el("div", { className: "hp-line" }, line),
+      t && t.phase !== "idle" ? el("div", { className: "hp-goal muted small", title: t.goal }, t.goal) : null,
+      el(
+        "div",
+        { className: "hp-facts muted small num" },
+        el("span", {}, !now ? "이번 실행 없음" : now.tokens ? `이번 실행 토큰 ${shortCount(now.tokens)} · ${money(now.cost)}` : "이번 실행 사용량 기록 없음"),
+        el("span", {}, `${past.tokens ? `누적 토큰 ${shortCount(past.tokens)} · ${money(past.cost)} · ` : ""}지난 실행 ${p.history.length}개`),
+      ),
+      el("div", { className: `hp-build small ${buildClass || "muted"}` }, el("span", { className: "muted" }, "빌드 "), buildText),
+      buildTail(p),
+    ),
+    el("div", { className: "hp-actions" }, ...actions),
+  );
+}
+
+/** 이 PC에서 빌드·테스트가 실패했으면 그 출력의 끝부분을 카드에서 바로 펼쳐 본다 */
+function buildTail(p: Proj): HTMLElement | null {
+  const pc = p.team?.pc_check;
+  if (!pc || pc.running || !pc.tail) return null;
+  const failed = pc.build_ok === false || pc.test_ok === false || pc.output_exists === false;
+  if (!failed) return null;
+  const k = key(p.path);
+  const d = el(
+    "details",
+    { className: "hp-tail", open: openTails.has(k) },
+    el("summary", {}, "실패 출력 보기"),
+    el("pre", { className: "output" }, pc.tail),
+    el("p", { className: "muted small" }, "실행 탭에서 '이어서 하기'를 누르면 이 출력이 리더에게 전해져 팀이 고칩니다."),
+  );
+  d.addEventListener("toggle", () => (d.open ? openTails.add(k) : openTails.delete(k)));
+  return d;
+}
+
+/** 사이드바의 프로젝트마다 팀 상태 점을 붙인다: 일하는 중 · 답을 기다림 · 결과 확인 대기 */
+function drawDots() {
+  document.querySelectorAll<HTMLElement>("#project-tabs .pitem").forEach((item) => {
+    item.querySelector(".pitem-state")?.remove();
+    const t = projects.get(key(item.dataset.path ?? ""))?.team;
+    if (!t) return;
+    const kind = t.pending_setup || t.phase === "waiting_user" ? "ask" : t.phase === "running" ? "live" : t.phase === "review" ? "review" : "";
+    if (!kind) return;
+    const label = kind === "ask" ? "답을 기다림" : kind === "live" ? "팀이 일하는 중" : "결과 확인 대기";
+    const dot = el("span", { className: `pitem-state ${kind}`, title: label });
+    dot.setAttribute("role", "img");
+    dot.setAttribute("aria-label", label);
+    item.querySelector(".pitem-name")?.prepend(dot);
+  });
+}
+
+function setNote(text: string) {
+  const n = $("home-updated");
+  n.textContent = text;
+  n.className = "msg error";
+}
+
+// ---- 앱 상태 ----
+
+interface Row {
+  name: string;
+  /** ok: 준비됨, bad: 이것 때문에 시작할 수 없음, off: 선택 사항이 꺼져 있음 */
+  level: "ok" | "bad" | "off";
+  label: string;
+  detail: string;
+  action?: { label: string; run: (b: HTMLButtonElement) => void };
+}
+
+function rows(): Row[] {
+  const out: Row[] = [];
+  const e = status.engine;
+  out.push({
+    name: "Docker",
+    level: e?.reachable ? "ok" : "bad",
+    label: e?.reachable ? "연결됨" : "연결 안 됨",
+    detail: e?.reachable ? [e.version && `엔진 ${e.version}`, e.os].filter(Boolean).join(" · ") : "Docker Desktop을 설치하고 켜 주세요. 설치되어 있으면 팀을 시작할 때 앱이 켜고 기다립니다.",
+    action: { label: "다시 확인", run: (b) => void busy(b, renderHome) },
+  });
+  if (isRemote) return out;
+
+  const claude = status.creds?.items.find((c) => c.provider === "claude");
+  out.push({
+    name: "Claude 토큰",
+    level: claude?.saved ? "ok" : "bad",
+    label: claude?.saved ? "저장됨" : "없음",
+    detail: claude?.saved ? `${claude.masked ?? ""}${claude.saved_at ? ` · ${when(claude.saved_at)}에 저장` : ""}` : "터미널에서 claude setup-token을 실행해 받은 값을 앱 설정에 붙여 넣으세요.",
+    action: { label: claude?.saved ? "바꾸기" : "토큰 넣기", run: () => show("app") },
+  });
+  const r = status.remote;
+  out.push({
+    name: "모바일 접속",
+    level: r?.running ? "ok" : "off",
+    label: r?.running ? "켜짐" : "꺼짐",
+    detail: r?.running ? `${r.tailscale_url ?? r.local_url} · 등록한 기기 ${r.devices.length}대${r.tailscale_note ? ` · ${r.tailscale_note}` : ""}` : (r?.error ?? "켜 두면 폰 브라우저로 팀을 볼 수 있습니다 (선택)."),
+    action: { label: "설정", run: () => show("app") },
+  });
+  const s = status.snapshot;
+  if (s) out.push({ name: "환경 스냅샷", level: "ok", label: `${s.count}개`, detail: `${formatBytes(s.bytes) || "0"} · ${s.dir}`, action: { label: "위치 바꾸기", run: () => show("app") } });
+  out.push({ name: "앱 버전", level: "ok", label: status.version ? `v${status.version}` : "-", detail: "OrchestrationEditor", action: { label: "사용법", run: () => show("help") } });
+  return out;
+}
+
+function statusRow(r: Row): HTMLElement {
+  const pill = r.level === "ok" ? "pill-ok" : r.level === "bad" ? "pill-bad" : "pill-muted";
+  let btn: HTMLButtonElement | null = null;
+  if (r.action) {
+    btn = el("button", { type: "button", className: "link", textContent: r.action.label });
+    btn.addEventListener("click", () => r.action!.run(btn!));
+  }
+  return el("div", { className: "status-row" }, el("strong", {}, r.name), el("span", { className: `pill ${pill}` }, r.label), el("span", { className: "muted small sr-detail", title: r.detail }, r.detail), btn);
+}
+
+/** 맨 위 한 줄: 바로 쓸 수 있는지, 무엇을 먼저 해야 하는지 */
+function readyBanner(list: Row[], projs: Proj[]): HTMLElement {
+  const todo: { text: string; label: string; run: () => void }[] = [];
+  for (const r of list.filter((x) => x.level === "bad")) todo.push({ text: `${r.name}: ${r.detail}`, label: r.action?.label ?? "", run: () => r.action?.run(el("button")) });
+  if (!isRemote && projs.length === 0) todo.push({ text: "프로젝트: 작업할 폴더를 열어 주세요.", label: "폴더 열기", run: () => $("project-add").click() });
+  if (todo.length === 0) {
+    const live = projs.filter((p) => isLive(p.team)).length;
+    const waiting = projs.filter((p) => p.team?.phase === "waiting_user" || p.team?.pending_setup).length;
+    const review = projs.filter((p) => p.team?.phase === "review").length;
+    const parts = [live ? `팀 ${live}개가 일하는 중` : "", waiting ? `${waiting}개가 답을 기다림` : "", review ? `${review}개가 결과 확인을 기다림` : ""].filter(Boolean);
+    return el("div", { className: `home-banner ${waiting || review ? "warn" : "ok"}` }, el("strong", {}, parts.length ? parts.join(" · ") : "✓ 바로 쓸 수 있습니다"), parts.length ? null : el("span", { className: "muted" }, " 프로젝트를 골라 목표를 적으면 팀이 시작합니다."));
+  }
+  return el(
+    "div",
+    { className: "home-banner bad" },
+    el("strong", {}, `먼저 ${todo.length}가지를 준비해 주세요`),
+    el(
+      "ul",
+      {},
+      ...todo.map((t) => {
+        const b = el("button", { type: "button", className: "link", textContent: t.label });
+        b.addEventListener("click", t.run);
+        return el("li", {}, t.text, " ", t.label ? b : null);
+      }),
+    ),
+  );
+}
+
+// ---- 그리기 ----
+
+/** 왼쪽 아래의 사용량 한 줄 (어느 화면에서든 보인다) */
+function drawSide() {
+  const list = [...projects.values()];
+  const sum = totals(list);
+  const live = list.filter((p) => isLive(p.team)).length;
+  const waiting = list.some((p) => p.team?.phase === "waiting_user" || p.team?.pending_setup);
+  const side = $("side-usage");
+  side.hidden = list.length === 0;
+  side.classList.toggle("live", live > 0);
+  side.classList.toggle("asking", waiting);
+  side.replaceChildren(
+    ...(live ? [el("span", { className: "side-live" }, waiting ? "● 답을 기다리는 팀이 있습니다" : `● 팀 ${live}개 일하는 중`)] : []),
+    el("span", {}, sum.today.tokens ? `오늘 토큰 ${shortCount(sum.today.tokens)} · ${money(sum.today.cost)}` : "오늘 사용량 없음"),
+  );
+}
+
+function draw() {
+  drawSide();
+  drawDots();
+  if (current !== "home") return;
+  const list = [...projects.values()];
+  const sum = totals(list);
+  const statusRows = rows();
+
+  $("home-ready").replaceChildren(readyBanner(statusRows, list));
+  $("home-projects").replaceChildren(
+    ...(list.length
+      ? // 일하는 팀이 맨 위로 오게 한다
+        [...list].sort((a, b) => Number(isLive(b.team)) - Number(isLive(a.team))).map(projectCard)
+      : [el("p", { className: "muted" }, "열린 프로젝트가 없습니다. 왼쪽 + 를 눌러 프로젝트 폴더를 여세요.")]),
+  );
+  $("home-usage").replaceChildren(
+    stat("지금 도는 팀", sum.live, sum.live.runs ? `${sum.live.runs}개 실행 중` : "실행 중인 팀 없음", sum.live.runs > 0),
+    stat("오늘", sum.today, `오늘 시작한 실행 ${sum.today.runs}개`),
+    stat("최근 7일", sum.week, `실행 ${sum.week.runs}개`),
+    stat("전체", sum.all, `실행 ${sum.all.runs}개`),
+  );
+  // 한도에 걸려 멈춘 팀이 있으면 언제 풀리는지 알려 준다
+  const limited = list.filter((p) => p.team?.limit && !isLive(p.team));
+  $("home-limits").replaceChildren(...limited.map((p) => el("p", { className: "msg warn" }, `${baseName(p.path)}: ${limitText(p.team!.limit!, p.team!.ended)}. 풀린 뒤 '이어서 하기'를 누르면 멈춘 곳부터 이어 갑니다.`)));
+  $("home-status").replaceChildren(...statusRows.map(statusRow));
+  const upd = $("home-updated");
+  upd.className = "muted small num";
+  upd.textContent = loadedAt ? `${new Date(loadedAt).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" })} 기준` : "";
+
+  // 일하는 팀이 있으면 1초마다 지난 시간만 바꾼다
+  const anyLive = list.some((p) => isLive(p.team));
+  if (anyLive && ticker === undefined)
+    ticker = window.setInterval(() => {
+      if (current !== "home") return;
+      document.querySelectorAll<HTMLElement>("#home-projects [data-since]").forEach((n) => (n.textContent = since(Number(n.dataset.since), null)));
+    }, 1000);
+  if (!anyLive && ticker !== undefined) {
+    window.clearInterval(ticker);
+    ticker = undefined;
+  }
+}
+
+export function initHome() {
+  const refresh = $<HTMLButtonElement>("home-refresh");
+  refresh.addEventListener("click", () => busy(refresh, renderHome));
+  $("side-usage").addEventListener("click", () => show("home"));
+  document.addEventListener("tabs-rendered", drawDots);
+
+  // 팀이 일하는 동안: 상태가 바뀔 때마다 사용량과 카드가 저절로 바뀐다
+  let queued = false;
+  on<{ project: string; state: TeamState }>("team-state", (p) => {
+    const proj = projects.get(key(p.project));
+    if (!proj) return;
+    const ended = isLive(proj.team) && !isLive(p.state);
+    proj.team = p.state;
+    loadedAt = Date.now();
+    // 실행이 끝나거나 처음으로 돌아가면 지난 실행 목록이 바뀐다
+    if (ended || p.state.phase === "idle") void api.teamHistory(proj.path).then((h) => ((proj.history = h), draw()), () => undefined);
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      draw();
+    });
+  });
+  // 프로젝트를 열거나 닫으면 목록을 다시 읽는다
+  document.addEventListener("project-changed", () => void loadProjects().then(draw));
+  document.addEventListener("remote-resync", () => void loadProjects().then(draw));
+}

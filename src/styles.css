@@ -874,7 +874,7 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 body.remote .remote-only { display: block; margin: 0; }
 body.remote #project-add,
 body.remote .pitem-close,
-body.remote .side-foot,
+body.remote .side-foot[data-nav="app"],
 body.remote .ptabs-nav,
 body.remote #project-actions,
 body.remote #engine-refresh,
@@ -899,15 +899,9 @@ body.remote textarea, body.remote input { font-size: 16px; }
   body.remote .views { padding: 0 12px 32px; }
   body.remote .project-bar { margin: 0 -12px 12px; padding: 10px 12px; }
   body.remote #project-path { display: none; }
-  body.remote .team-chat { height: auto; }
-  body.remote .timeline { padding: 12px; overflow-y: visible; }
-  body.remote .team-side { position: static; max-height: none; }
-  /* 입력창은 긴 대화를 읽는 동안에도 화면 아래에 붙어 있다 (리더 질문에 바로 답할 수 있게) */
-  body.remote .say-bar { position: sticky; bottom: 0; z-index: 2; background: var(--surface); padding: 10px 12px; gap: 8px; border-radius: 0 0 10px 10px; }
-  body.remote .say-bar button { padding-left: 12px; padding-right: 12px; }
-  body.remote .chat-head { padding: 12px; }
-  body.remote .team-flow { padding: 12px; overflow-x: auto; }
-  body.remote .side-status { flex-wrap: wrap; }
+  /* 폰에서는 프로젝트 이름이 위의 띠에 이미 있고 탭·버튼도 숨겨져 있어 머리말이 빈 줄이 된다 */
+  body.remote .project-bar { display: none; }
+  body.remote .views { padding-top: 10px; }
   body.remote .setup-panel .plan-actions { flex-wrap: wrap; }
   body.remote #team-review, body.remote .panel.roomy { padding: 14px; }
 }
@@ -965,4 +959,162 @@ label.check input, .mode-card input { flex: none; width: 16px; height: 16px; mar
   .build-row, .kv { grid-template-columns: 1fr; gap: 2px; }
   .secret-row { grid-template-columns: minmax(0, 1fr) auto; }
   .secret-row.secret-add { grid-template-columns: 1fr; }
+}
+
+/* ---- 좁은 화면의 팀 화면: 대화 · 팀원 · 흐름을 탭으로 나눈다 ----
+   세 칸을 아래로 쌓으면 긴 대화 밑에 팀원·중지 버튼·흐름 그림이 묻혀 닿을 수 없다.
+   상태 줄과 탭은 위에 고정하고, 고른 칸 하나가 남은 화면을 채워 그 안에서만 스크롤한다 */
+.pane-tabs { display: none; }
+.team-people { display: grid; gap: 12px; align-content: start; min-width: 0; }
+.more-btn { display: none; }
+@media (max-width: 760px) {
+  /* 주소창이 접히고 펴져도 입력창이 화면 밖으로 밀리지 않게 보이는 높이를 쓴다 */
+  html, body { height: 100dvh; }
+  .shell { grid-template-rows: auto minmax(0, 1fr); }
+  /* 프로젝트 띠: 옆으로 밀어서 넘긴다. 오른쪽 끝을 흐리게 해 가려진 프로젝트가 더 있음을 알린다 */
+  .shell .sidebar .plist { padding-right: 28px; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); overscroll-behavior-x: contain; }
+  .views:has(> [data-view="run"]:not([hidden])) { display: flex; flex-direction: column; padding-bottom: 0; }
+  .views > .project-bar { flex: none; }
+  .views > [data-view="run"]:not([hidden]) { display: flex; flex-direction: column; flex: 1 0 auto; gap: 10px; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  #team-history { margin-top: 0; }
+  .history-bar { margin-bottom: 0; flex-wrap: wrap; padding: 10px 12px; }
+
+  .team-board { display: flex; flex-direction: column; gap: 8px; flex: 1 1 420px; min-height: min(420px, 70dvh); }
+  /* 결과 패널이 위에 있을 때(팀이 멈춘 뒤)는 내려가면 팀 화면이 화면 하나를 거의 채우게 한다 */
+  [data-view="run"]:has(> #team-review:not([hidden])) .team-board { min-height: 85dvh; }
+  .file-list.scroll { max-height: 240px; }
+  .fstat { white-space: nowrap; flex: none; }
+  .panel-title { flex-wrap: wrap; gap: 4px 12px; }
+  .team-board .team-main, .team-board .team-side { display: contents; }
+  /* 상태 한 줄 + 중지 */
+  .side-status { order: 0; padding: 8px 12px; }
+  .status-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; }
+  .side-status button { flex: none; }
+  .pane-tabs { order: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 3px; background: var(--chip); border-radius: 8px; }
+  .pane-tabs button { border: 0; background: none; color: var(--muted); padding: 7px 4px; white-space: nowrap; }
+  .pane-tabs button.active { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+  .team-board .team-chat, .team-board .team-flow, .team-board .team-people { order: 2; display: none; flex: 1 1 0; min-height: 0; height: auto; }
+  .team-board[data-pane="chat"] .team-chat { display: grid; }
+  .team-board[data-pane="flow"] .team-flow { display: grid; align-content: start; overflow-y: auto; padding: 12px; }
+  .team-board[data-pane="team"] .team-people { display: grid; overflow-y: auto; }
+  .team-flow .flow-scroll { max-height: none; }
+
+  /* 대화: 얼굴 동그라미와 부가 정보를 빼서 글이 화면 폭을 다 쓰게 한다 (누구인지는 이름 색과 말풍선 옆 줄로 보인다) */
+  .chat-head { padding: 10px 12px; }
+  .goal.clamped { -webkit-line-clamp: 2; }
+  .timeline { padding: 12px; gap: 14px; overscroll-behavior: contain; }
+  .timeline .avatar, .msg-head .role, .msg-head .usage-chip { display: none; }
+  .msg-col { flex: 1 1 auto; }
+  .msg-row.mine .msg-col { flex: 0 1 auto; max-width: 88%; }
+  .bubble { padding: 9px 12px; }
+  /* 긴 보고는 접어 둔다. 한 사람의 말이 화면 몇 장을 차지하면 대화 흐름을 따라갈 수 없다 */
+  .bubble .text.long:not(.open) { max-height: 15.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 72%, transparent); mask-image: linear-gradient(#000 72%, transparent); }
+  .more-btn { display: inline-block; justify-self: start; font-size: 13px; padding: 2px 0; }
+  .say-bar { padding: 8px 10px; gap: 6px; }
+  .say-bar button { padding: 9px 12px; white-space: nowrap; }
+  .say-bar textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .member-card { padding: 10px 12px; }
+  .agent-log .run-log { max-height: 55dvh; }
+  .log-line { grid-template-columns: 30px minmax(0, 1fr); gap: 8px; }
+}
+
+/* ---- 사이드바 아래: 사용량 한 줄과 앱 화면 버튼 ---- */
+.side-nav { display: grid; gap: 1px; padding: 4px 8px 8px; }
+.side-nav .side-foot { margin: 0; }
+.side-usage { display: grid; gap: 1px; margin-top: 4px; padding: 4px 2px; border: 0; background: none; text-align: left; font-size: 11.5px; color: var(--muted); border-radius: 4px; }
+.side-usage:hover:not(:disabled) { color: var(--fg); background: var(--chip); }
+.side-usage[hidden] { display: none; }
+.side-usage .side-live { color: var(--ok); font-weight: 600; }
+.side-usage.asking .side-live { color: var(--warn); }
+/* 프로젝트 이름 앞의 팀 상태 점 */
+.pitem-state { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.pitem-state.live { background: var(--ok); animation: dot-pulse 1.6s ease-in-out infinite; }
+.pitem-state.ask { background: var(--warn); }
+.pitem-state.review { box-shadow: inset 0 0 0 2px var(--accent); }
+@keyframes dot-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .pitem-state.live { animation: none; } }
+
+/* 목표 칸 아래 예시 */
+.goal-examples { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; }
+.chip-btn { padding: 3px 10px; border-radius: 999px; font-size: 12.5px; background: var(--chip); border-color: transparent; }
+.goal-examples .link { font-size: 12.5px; margin-left: 4px; }
+
+/* ---- 현황 ---- */
+.home-banner { border-radius: 8px; padding: 12px 16px; font-size: 14px; }
+.home-banner.ok { background: var(--ok-soft); }
+.home-banner.ok strong { color: var(--ok); }
+.home-banner.warn { background: var(--warn-soft); }
+.home-banner.warn strong { color: var(--warn); }
+.home-banner.bad { background: var(--bad-soft); }
+.home-banner.bad strong { color: var(--bad); }
+.home-banner ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; display: grid; gap: 4px; }
+.home-projects { display: grid; gap: 10px; }
+.home-proj { display: flex; justify-content: space-between; align-items: center; gap: 12px 20px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 8px; }
+.home-proj.live { border-left-color: var(--ok); }
+.hp-main { display: grid; gap: 4px; min-width: 0; flex: 1 1 320px; }
+.hp-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hp-top strong { font-size: 15px; }
+.hp-line { font-size: 13.5px; overflow-wrap: anywhere; }
+.hp-goal { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hp-facts { display: flex; gap: 4px 18px; flex-wrap: wrap; }
+.hp-build { overflow-wrap: anywhere; }
+.hp-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.hp-tail { font-size: 13px; min-width: 0; }
+.hp-tail summary { cursor: pointer; color: var(--warn); width: fit-content; }
+.hp-tail pre.output { max-height: 240px; overflow: auto; margin: 6px 0; }
+.hp-tail p { margin: 0; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.stat { display: grid; gap: 1px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.stat.live { border-color: var(--ok); background: var(--ok-soft); }
+.stat-num { font-size: 22px; line-height: 1.25; }
+#home-limits:empty { display: none; }
+#home-limits .msg { margin: 0; }
+.status-rows { display: grid; }
+.status-row { display: grid; grid-template-columns: 96px auto minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.status-row:last-child { border-bottom: 0; }
+.status-row .pill { justify-self: start; }
+.sr-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-row .link { font-size: 12.5px; white-space: nowrap; }
+
+/* ---- 사용법 ---- */
+#help-search { width: min(360px, 70vw); }
+.help { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 20px; align-items: start; }
+.help-toc { position: sticky; top: 12px; display: grid; gap: 1px; }
+.help-toc-item { text-align: left; border-color: transparent; background: none; color: var(--muted); padding: 5px 10px; font-size: 13px; }
+.help-toc-item:hover:not(:disabled) { background: var(--chip); color: var(--fg); border-color: transparent; }
+.help-toc-item[hidden] { display: none; }
+.help-body { display: grid; gap: 14px; max-width: 860px; }
+.help-sec { scroll-margin-top: 12px; line-height: 1.65; gap: 10px; }
+.help-sec[hidden] { display: none; }
+.help-sec h2 { font-size: 17px; }
+.help-sec p { margin: 0; }
+.help-sec code { font-family: var(--mono); font-size: 12.5px; background: var(--chip); padding: 1px 5px; border-radius: 4px; }
+.help-sec kbd { font-family: var(--font); font-size: 12px; white-space: nowrap; }
+.help-steps, .help-list { margin: 0; padding-left: 22px; display: grid; gap: 4px; }
+.help-table { margin: 0; display: grid; grid-template-columns: minmax(110px, 190px) minmax(0, 1fr); gap: 0 16px; }
+.help-table dt, .help-table dd { margin: 0; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.help-table dt { font-weight: 600; }
+.help-table dt:nth-last-child(2), .help-table dd:last-child { border-bottom: 0; }
+.help-note { background: var(--accent-soft); border-radius: 6px; padding: 10px 14px; font-size: 13px; }
+.help-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+@media (max-width: 760px) {
+  .side-nav { order: 4; display: flex; padding: 0; gap: 2px; }
+  .side-nav .side-foot { padding: 4px 8px; }
+  .side-usage { margin: 0; padding: 0 4px; }
+  .side-engine { display: flex; align-items: center; gap: 6px; }
+  .help { grid-template-columns: 1fr; }
+  .help-toc { position: static; display: flex; flex-wrap: wrap; }
+  .help-table { grid-template-columns: 1fr; }
+  .help-table dt { border-bottom: 0; padding-bottom: 0; }
+  .status-row { grid-template-columns: auto auto minmax(0, 1fr); }
+  .status-row .sr-detail { grid-column: 1 / -1; grid-row: 2; white-space: normal; }
+}
+
+/* 폰: 위쪽 띠에 현황·사용법 버튼을 남긴다 (앱 설정은 PC에서만) */
+@media (max-width: 760px) {
+  body.remote .sidebar { flex-wrap: wrap; }
+  body.remote .side-nav { margin-left: auto; padding: 0 8px 0 0; }
+  body.remote .home-proj { padding: 12px; }
+  body.remote .hp-actions button { padding: 9px 14px; }
 }

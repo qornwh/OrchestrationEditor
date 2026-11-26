@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 import { api, errorText, type McpView, type ProjectSettings, type ProjectView, SEATS } from "./api";
 import { $, busy, el, setMsg } from "./dom";
-import { current, show, state } from "./state";
+import { current, isAppView, show, state } from "./state";
 
 type Tab = "form" | "raw";
 let tab: Tab = "form";
@@ -142,6 +142,14 @@ function input(spec: FieldSpec, s: ProjectSettings): HTMLElement {
 }
 
 /** 자주 쓰는 모델 별칭. 설정 파일에 전체 모델 ID를 직접 적었다면 그 값도 목록에 끼워 보여 준다 */
+const EFFORT_CHOICES = [
+  { value: "low", label: "낮음 · 빠르고 저렴" },
+  { value: "medium", label: "보통" },
+  { value: "high", label: "높음" },
+  { value: "xhigh", label: "매우 높음" },
+  { value: "max", label: "최대 · 가장 느리고 비쌈" },
+];
+
 const MODEL_CHOICES = [
   { value: "opus", label: "Opus · 가장 강함" },
   { value: "sonnet", label: "Sonnet · 빠르고 저렴" },
@@ -149,8 +157,8 @@ const MODEL_CHOICES = [
 ];
 
 /** 모델 드롭다운. 첫 항목(빈 값)의 뜻은 자리마다 다르다: 팀 공통은 "계정 기본", 자리는 "팀 모델 따름" */
-function modelSelect(id: string, value: string, emptyLabel: string, onChange: (v: string) => void): HTMLSelectElement {
-  const options = [{ value: "", label: emptyLabel }, ...MODEL_CHOICES];
+function modelSelect(id: string, value: string, emptyLabel: string, onChange: (v: string) => void, choices = MODEL_CHOICES): HTMLSelectElement {
+  const options = [{ value: "", label: emptyLabel }, ...choices];
   if (value && !options.some((o) => o.value === value)) options.push({ value, label: value });
   const select = el("select", { id }, ...options.map((o) => el("option", { value: o.value, textContent: o.label })));
   select.value = value;
@@ -192,6 +200,12 @@ function seatsSection(s: ProjectSettings): HTMLElement {
       { className: "seat-row" },
       el("label", { htmlFor: "f-team-model" }, el("strong", {}, "팀 전체"), el("span", { className: "muted small" }, "모든 자리가 이 모델을 씁니다")),
       modelSelect("f-team-model", s.team.model, "계정 기본 모델", (v) => { s.team.model = v; }),
+    ),
+    el(
+      "div",
+      { className: "seat-row" },
+      el("label", { htmlFor: "f-team-effort" }, el("strong", {}, "작업 강도"), el("span", { className: "muted small" }, "높을수록 깊이 생각하고 토큰을 더 씁니다")),
+      modelSelect("f-team-effort", s.team.effort ?? "", "모델 기본값", (v) => { s.team.effort = v; }, EFFORT_CHOICES),
     ),
     details,
   );
@@ -329,7 +343,7 @@ export function renderTabs() {
       });
       const item = el(
         "div",
-        { className: `pitem${active ? " active" : ""}`, title: path, tabIndex: 0 },
+        { className: `pitem${active ? " active" : ""}`, title: path, tabIndex: 0, dataset: { path } },
         el(
           "div",
           { className: "pitem-text" },
@@ -342,14 +356,19 @@ export function renderTabs() {
       item.setAttribute("aria-selected", String(active));
       const activate = async () => {
         if (!active) await openProject(path);
-        // 앱 설정을 보다가 프로젝트를 누르면 그 프로젝트 화면으로 돌아간다
+        // 앱 설정·현황·사용법을 보다가 프로젝트를 누르면 그 프로젝트의 실행 화면으로 돌아간다
         if (current === "app") show("project");
+        else if (isAppView(current)) show("run");
       };
       item.addEventListener("click", activate);
       item.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); } });
       return item;
     }),
   );
+  // 좁은 화면에서는 목록이 가로로 밀리는 한 줄이다. 고른 프로젝트가 가려져 있으면 보이는 자리로 민다
+  document.querySelector("#project-tabs .pitem.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  // 목록을 새로 그렸다: 프로젝트마다 팀 상태 점을 다시 붙인다 (home.ts)
+  document.dispatchEvent(new CustomEvent("tabs-rendered"));
 }
 
 async function closeProject(path: string) {

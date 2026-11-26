@@ -20,7 +20,7 @@ use crate::settings::project::{self, ProjectSettings, parse_memory};
 /// 사본에서 빼는 폴더 (빌드 산출물, 다른 저장소 정보, 이미지 설계도)
 /// 지식 문서와 팀 노트도 뺀다: 에이전트는 /home/agent/docs와 /team/notes.md로 받으므로,
 /// 작업 폴더에 또 있으면 같은 내용을 두 군데서 읽게 된다.
-pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".orchestration/environment", ".orchestration/docs", ".orchestration/memory"];
+pub const SKIP_DIRS: &[&str] = &[".git", "target", "src-tauri/target", "node_modules", ".orchestration/environment", ".orchestration/docs", ".orchestration/memory"];
 const MAX_COPY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 400 * 1024;
 const GIT: &str = "git -c user.name=OrchestrationEditor -c user.email=agent@orchestration.local -c core.quotepath=off";
@@ -341,6 +341,8 @@ pub struct ClaudeOptions<'a> {
     pub read_only: bool,
     /// 쓸 모델 (`--model`). None이면 계정 기본 모델
     pub model: Option<&'a str>,
+    /// 작업 강도 (`--effort`). None이면 모델 기본값
+    pub effort: Option<&'a str>,
 }
 
 /// 컨테이너에서 `claude -p`를 실행한다. 기록은 `emit`으로 넘기고, 마지막 보고와 세션 ID를 돌려준다.
@@ -383,6 +385,10 @@ pub async fn run_claude_with(
     if let Some(m) = opts.model.filter(|m| crate::settings::project::is_model_name(m)) {
         args.push("--model".into());
         args.push(m.into());
+    }
+    if let Some(e) = opts.effort.filter(|e| crate::settings::project::EFFORTS.contains(e)) {
+        args.push("--effort".into());
+        args.push(e.into());
     }
     if let Some(path) = mcp_config {
         args.push("--mcp-config".into());

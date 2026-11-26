@@ -15,7 +15,7 @@ import { api, errorText, type ChatMessage, type HistoryItem, type Member, type P
 import { $, busy, el } from "./dom";
 import { drawFlow } from "./flow";
 import { current, state } from "./state";
-import { ask, isRemote, on } from "./transport";
+import { ask, isRemote, notify, on } from "./transport";
 
 /** 리더 이름 (Rust team::protocol::LEADER와 같아야 한다). 리더는 항상 있는 고정 역할이다. */
 const LEADER = "리더";
@@ -38,6 +38,39 @@ let ticker: number | undefined;
 let lastPhase: TeamState["phase"] | null = null;
 
 const projectPath = () => state.project?.path ?? null;
+
+// ---- 좁은 화면(폰): 대화 · 팀원 · 흐름 탭 ----
+// 넓은 창에서는 세 칸이 나란히 보이고 탭은 숨겨져 있다 (styles.css의 .pane-tabs)
+
+type Pane = "chat" | "team" | "flow";
+const narrow = () => window.matchMedia("(max-width: 760px)").matches;
+/** 대화 칸을 떠날 때의 스크롤 자리 (숨긴 칸은 자리를 잃어서 돌아올 때 되돌린다). null이면 맨 아래 */
+let chatTop: number | null = null;
+/** 좁은 화면에서 펼쳐 둔 긴 말 (다시 그려도 펼친 채로 둔다) */
+const opened = new Set<number>();
+
+function showPane(pane: Pane) {
+  const board = $("team-board");
+  const box = $("team-timeline");
+  const from = board.dataset.pane as Pane;
+  if (from === pane) return;
+  if (from === "chat") chatTop = box.scrollTop + box.clientHeight >= box.scrollHeight - 40 ? null : box.scrollTop;
+  board.dataset.pane = pane;
+  drawPaneTabs();
+  if (pane === "chat") box.scrollTop = chatTop ?? box.scrollHeight;
+}
+
+function drawPaneTabs() {
+  const now = $("team-board").dataset.pane;
+  const t = shown();
+  const working = t && !viewing ? t.members.filter((m) => m.status === "working").length + (t.leader_working ? 1 : 0) : 0;
+  $("team-panes").querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pane === now);
+    b.setAttribute("aria-selected", String(b.dataset.pane === now));
+    // 팀원 탭에는 지금 일하는 사람 수를 붙여, 대화를 보는 중에도 팀이 도는지 알 수 있게 한다
+    if (b.dataset.pane === "team") b.textContent = working ? `팀원 · ${working}명 일하는 중` : `팀원 ${t ? t.members.length + 1 : ""}`.trim();
+  });
+}
 
 // ---- 첨부 파일 ----
 // 목표와 대화에 이미지·파일을 붙인다: 버튼으로 고르기, 붙여넣기(화면 캡처), 창에 끌어다 놓기.
@@ -154,9 +187,9 @@ function addUsage(a: Usage, b?: Usage | null): Usage {
   };
 }
 
-const tokenTotal = (u: Usage) => u.input + u.cache_write + u.cache_read + u.output;
+export const tokenTotal = (u: Usage) => u.input + u.cache_write + u.cache_read + u.output;
 
-function shortCount(n: number): string {
+export function shortCount(n: number): string {
   if (n < 1000) return String(n);
   if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
   return `${(n / 1_000_000).toFixed(2)}M`;
@@ -179,7 +212,7 @@ function usageChip(u?: Usage | null): HTMLElement | null {
   return el("span", { className: "usage-chip num", title: usageDetail(u) }, text);
 }
 
-function teamUsage(t: TeamState): Usage {
+export function teamUsage(t: TeamState): Usage {
   return t.members.reduce((sum, m) => addUsage(sum, m.usage), addUsage(NO_USAGE, t.leader_usage));
 }
 
@@ -199,7 +232,7 @@ function message(text: string | null) {
   m.className = `msg ${text ? "error" : ""}`;
 }
 
-function since(start: number | null, end: number | null) {
+export function since(start: number | null, end: number | null) {
   if (!start) return "";
   const sec = Math.max(0, (end ?? Date.now() / 1000) - start);
   const h = Math.floor(sec / 3600);
@@ -360,8 +393,11 @@ function drawTimeline() {
   const t = shown();
   if (!t) return;
   const box = $("team-timeline");
-  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  // 좁은 화면에서 다른 탭을 보는 중이면 대화 칸은 숨겨져 있어 스크롤 자리를 잴 수 없다 (돌아올 때 showPane이 맞춘다)
+  const atBottom = box.clientHeight > 0 && box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  const keep = box.scrollTop;
   box.replaceChildren(...t.messages.map(bubble));
+  if (!atBottom) box.scrollTop = keep;
   if (viewing) return;
   if (t.pending_setup) box.append(setupPanel(t.pending_setup));
   if (t.leader_working) box.append(typing(LEADER, "생각하는 중"));
@@ -438,6 +474,7 @@ function setMsgText(node: HTMLElement, text: string) {
 function jumpTo(msgId: number) {
   const row = document.querySelector<HTMLElement>(`#team-timeline [data-msg-id="${msgId}"]`);
   if (!row) return;
+  showPane("chat");
   row.scrollIntoView({ behavior: "smooth", block: "center" });
   row.classList.remove("flash");
   void row.offsetWidth;
@@ -474,7 +511,25 @@ function bubbleRow(m: ChatMessage): HTMLElement {
     el("span", { className: "time" }, new Date(m.at * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" })),
     usageChip(m.usage),
   );
-  const body = el("div", { className: `bubble k-${m.kind} c-${colorKey(m.from)}` }, el("div", { className: "text" }, m.text));
+  const text = el("div", { className: "text" }, m.text);
+  const body = el("div", { className: `bubble k-${m.kind} c-${colorKey(m.from)}` }, text);
+  // 긴 말은 좁은 화면에서 접어 두고 "더 보기"로 펼친다 (넓은 창에서는 버튼이 숨겨져 있고 전부 보인다)
+  if (m.text.length > 500 || m.text.split("\n").length > 10) {
+    const more = el("button", { type: "button", className: "link more-btn" });
+    const set = (open: boolean) => {
+      text.className = `text long${open ? " open" : ""}`;
+      more.textContent = open ? "접기" : "더 보기";
+    };
+    set(opened.has(m.id));
+    more.addEventListener("click", () => {
+      if (opened.delete(m.id)) set(false);
+      else {
+        opened.add(m.id);
+        set(true);
+      }
+    });
+    body.append(more);
+  }
   if (m.files.length) {
     body.append(el("details", { className: "fold" }, el("summary", {}, `합친 파일 ${m.files.length}개`), el("ul", { className: "tight mono small" }, ...m.files.map((f) => el("li", {}, f)))));
   }
@@ -535,6 +590,7 @@ function drawSide() {
     cards.push(card("PC 확인", "이 PC에서 빌드·테스트", pc?.running ? "working" : failed ? "failed" : "idle", pc?.running ? "돌리는 중" : failed ? "실패 — 눌러서 출력 보기" : pc ? "통과" : "", {}));
   }
   $("team-members").replaceChildren(...cards);
+  drawPaneTabs();
   drawAgentLog();
 }
 
@@ -577,7 +633,11 @@ function card(name: string, role: string, status: string, task: string, extra: C
   c.addEventListener("click", () => {
     focused = focused === name ? null : name;
     drawSide();
-    if (focused) void loadLog(focused);
+    if (focused)
+      void loadLog(focused).then(() => {
+        // 좁은 화면에서는 기록이 카드 목록 맨 아래에 열려 보이지 않는다. 그 자리로 내려 준다
+        if (narrow()) $("team-agent-log").scrollIntoView({ behavior: "smooth", block: "start" });
+      });
   });
   return c;
 }
@@ -618,7 +678,7 @@ async function loadLog(who: string) {
 
 // ---- 지난 실행 ----
 
-function when(sec: number | null): string {
+export function when(sec: number | null): string {
   if (!sec) return "";
   return new Date(sec * 1000).toLocaleString("ko-KR", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
@@ -876,8 +936,22 @@ async function resume() {
   if (!path) return;
   const input = $<HTMLTextAreaElement>("team-say");
   const note = input.value.trim();
-  // 실패하면(예: Docker가 꺼져 있음) 적은 말과 붙인 파일을 그대로 둔다
-  if (await withState(api.teamResume(path, note || null, attached))) clearSay();
+  if (!(await dockerOn())) return;
+  // 실패하면(예: Docker가 켜지지 않음) 적은 말과 붙인 파일을 그대로 둔다
+  if (await withState(api.teamResume(path, note || null, attached), true)) clearSay();
+}
+
+/** 일을 시작하기 전에 Docker가 켜져 있는지 본다. 꺼져 있으면 메시지 박스로 알리고, 켜고 계속할지 묻는다.
+ *  계속하면 앱이 Docker Desktop을 켜고 준비될 때까지 기다린다 (team_commands.rs의 check_ready). */
+async function dockerOn(): Promise<boolean> {
+  const s = await api.dockerStatus().catch(() => null);
+  if (s?.reachable) return true;
+  return ask("Docker가 꺼져 있습니다.\n\nDocker Desktop을 켜고, 준비되면 작업을 시작할까요? 켜지는 데 1~2분 걸릴 수 있습니다.", {
+    title: "Docker가 꺼져 있습니다",
+    kind: "warning",
+    okLabel: "켜고 시작",
+    cancelLabel: "취소",
+  });
 }
 
 function clearSay() {
@@ -889,8 +963,9 @@ function clearSay() {
 
 // ---- 동작 ----
 
-/** 명령을 부르고 화면을 다시 그린다. 성공했으면 true (입력창은 성공했을 때만 비운다) */
-async function withState(p: Promise<TeamState>): Promise<boolean> {
+/** 명령을 부르고 화면을 다시 그린다. 성공했으면 true (입력창은 성공했을 때만 비운다).
+ *  starting: 일을 시작·이어 가는 명령이면 Docker 때문에 실패했을 때 메시지 박스로도 알린다 */
+async function withState(p: Promise<TeamState>, starting = false): Promise<boolean> {
   try {
     team = await p;
     lastError = null;
@@ -901,6 +976,7 @@ async function withState(p: Promise<TeamState>): Promise<boolean> {
     await renderTeam();
     // renderTeam이 오류 줄을 지우지 않게 다시 보여 준다
     message(lastError);
+    if (starting && lastError.includes("Docker")) await notify(lastError, { title: "Docker가 꺼져 있습니다", kind: "error" });
     return false;
   }
 }
@@ -914,7 +990,17 @@ async function reset() {
   await withState(api.teamReset(path));
 }
 
+/** 목표 칸에 글을 채우고 커서를 둔다 (예시 버튼, 사용법 화면에서 쓴다) */
+export function fillGoal(text: string) {
+  const box = $<HTMLTextAreaElement>("team-goal");
+  box.value = text;
+  box.focus();
+  box.setSelectionRange(text.length, text.length);
+}
+
 export function initTeam() {
+  document.querySelectorAll<HTMLButtonElement>("[data-goal-example]").forEach((b) => b.addEventListener("click", () => fillGoal(b.title)));
+
   const start = $<HTMLButtonElement>("team-start");
   start.addEventListener("click", () =>
     busy(start, async () => {
@@ -926,9 +1012,10 @@ export function initTeam() {
         lastError = "무엇을 할지 한 줄 적어 주세요";
         return draw();
       }
+      if (!(await dockerOn())) return;
       logs.clear();
       focused = null;
-      if (await withState(api.teamStart(path, goal, attached))) {
+      if (await withState(api.teamStart(path, goal, attached), true)) {
         attached = [];
         drawAttached();
       }
@@ -983,6 +1070,8 @@ export function initTeam() {
       if (current !== "run" || !projectPath() || viewing) return;
       if (event.payload.type === "drop") addFiles(event.payload.paths);
     });
+
+  $("team-panes").querySelectorAll<HTMLButtonElement>("button").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.pane as Pane)));
 
   const stop = $<HTMLButtonElement>("team-stop");
   stop.addEventListener("click", () =>

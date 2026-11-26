@@ -4,7 +4,7 @@
 // 화면 코드는 어느 쪽인지 몰라도 되게 call / on 만 쓴다.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ask as tauriAsk } from "@tauri-apps/plugin-dialog";
+import { ask as tauriAsk, message as tauriMessage } from "@tauri-apps/plugin-dialog";
 
 /** 폰 브라우저 등 앱 창 밖에서 열렸는지 */
 export const isRemote = !("__TAURI_INTERNALS__" in window);
@@ -40,8 +40,14 @@ export async function upload<T>(url: string, query: Record<string, string>, file
 }
 
 /** 확인 창. 앱 창에서는 Tauri 대화 상자, 폰 브라우저에서는 브라우저의 확인 창 */
-export async function ask(message: string, options?: { title?: string; kind?: "info" | "warning" | "error" }): Promise<boolean> {
+export async function ask(message: string, options?: { title?: string; kind?: "info" | "warning" | "error"; okLabel?: string; cancelLabel?: string }): Promise<boolean> {
   return isRemote ? window.confirm(message) : tauriAsk(message, options);
+}
+
+/** 알림 창 (확인 버튼만). 앱 창에서는 Tauri 메시지 박스, 폰 브라우저에서는 브라우저의 알림 창 */
+export async function notify(message: string, options?: { title?: string; kind?: "info" | "warning" | "error" }): Promise<void> {
+  if (isRemote) window.alert(message);
+  else await tauriMessage(message, options);
 }
 
 // ---- 이벤트 ----

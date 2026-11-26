@@ -99,8 +99,14 @@ fn driver(app: &AppHandle, state: &AppState, project: &str, dir: PathBuf, goal: 
     }
 }
 
-/// Docker Desktop이 설치된 자리 (기본 설치 경로)
+/// Docker Desktop이 설치된 자리 (모든 사용자용 기본 설치 경로)
 const DOCKER_DESKTOP: &str = r"C:\Program Files\Docker\Docker\Docker Desktop.exe";
+
+/// Docker Desktop 실행 파일을 찾는다. 모든 사용자용 설치와 사용자별 설치(%LOCALAPPDATA%\Programs\DockerDesktop)를 차례로 본다.
+fn docker_desktop_exe() -> Option<PathBuf> {
+    let per_user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\DockerDesktop\Docker Desktop.exe"));
+    std::iter::once(PathBuf::from(DOCKER_DESKTOP)).chain(per_user).find(|p| p.is_file())
+}
 /// Docker가 꺼져 있을 때 켜고 기다리는 최대 시간(초)
 const DOCKER_WAIT_SECS: u64 = 120;
 
@@ -109,9 +115,9 @@ const DOCKER_WAIT_SECS: u64 = 120;
 async fn check_ready(state: &AppState) -> CmdResult<DockerManager> {
     let docker = manager(state)?;
     if !docker.engine_status().await.reachable {
-        let exe = Path::new(DOCKER_DESKTOP);
-        if !exe.is_file() || std::process::Command::new(exe).spawn().is_err() {
-            return Err(RunError::Invalid("Docker에 연결할 수 없습니다. Docker Desktop을 실행하세요".into()).into());
+        let started = docker_desktop_exe().is_some_and(|exe| std::process::Command::new(exe).spawn().is_ok());
+        if !started {
+            return Err(RunError::Invalid("Docker가 꺼져 있고 Docker Desktop을 찾지 못해 직접 켜지 못했습니다. Docker Desktop을 실행한 뒤 다시 눌러 주세요 (적은 내용은 그대로 있습니다)".into()).into());
         }
         let mut ready = false;
         for _ in 0..DOCKER_WAIT_SECS / 3 {

@@ -79,6 +79,9 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
             block("team", format!("{seat} 모델 이름이 올바르지 않습니다: {model:?} (예: opus, sonnet, claude-opus-5-5)"));
         }
     }
+    if !p.team.effort.trim().is_empty() && p.team.effort().is_none() {
+        block("team", format!("작업 강도 값이 올바르지 않습니다: {:?} (low, medium, high, xhigh, max 중 하나)", p.team.effort));
+    }
     if !SUPPORTED.iter().all(|p| ctx.saved_providers.contains(p)) {
         block("app.credentials", "Claude 토큰이 저장되어 있지 않습니다".into());
     }

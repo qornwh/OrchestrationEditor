@@ -6,6 +6,8 @@ import { initEnvironment, renderEnvironment } from "./environment";
 import { initKnowledge, renderKnowledge } from "./knowledge";
 import { initTeam, renderTeam } from "./team";
 import { $ } from "./dom";
+import { initHelp, renderHelp } from "./help";
+import { initHome, renderHome } from "./home";
 import { refreshEngine } from "./engine";
 import { runPreflight, initPreflight } from "./preflight";
 import { initProject, openProject, renderTabs } from "./project";
@@ -22,6 +24,8 @@ function initNav() {
     if (view === "preflight") void runPreflight();
     if (view === "knowledge") void renderKnowledge();
     if (view === "run") void renderTeam();
+    if (view === "home") void renderHome();
+    if (view === "help") renderHelp();
     if (view === "app") {
       void renderAppSettings();
       void renderRemote();
@@ -52,6 +56,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   initKnowledge();
   initTeam();
   initAppSettings();
+  initHome();
+  initHelp();
   if (!isRemote) initRemote();
   initWizard();
   // 앱을 열면 실행 탭(목표 입력)부터 보여준다
@@ -61,6 +67,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   state.app = await api.appSettingsGet();
   await initProject();
   renderTabs();
+  // 왼쪽 아래 사용량 한 줄을 채운다 (화면을 열지 않아도 보이게)
+  void renderHome();
   const last = state.app.last_project ?? state.app.recent_projects[state.app.recent_projects.length - 1];
   if (!state.app.setup_done && !isRemote) {
     openWizard();

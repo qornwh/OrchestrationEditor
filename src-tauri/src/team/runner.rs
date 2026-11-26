@@ -620,12 +620,13 @@ async fn claude_turn(
     label: &str,
     read_only: bool,
     model: Option<&str>,
+    effort: Option<&str>,
     emit: &mut (dyn FnMut(RunEvent) + Send),
 ) -> Result<engine::ClaudeResult, RunError> {
-    let r = engine::run_claude_with(&d.ctx(), tid, prompt(session.is_none()), minutes, label, ClaudeOptions { resume: session, read_only, model }, emit).await?;
+    let r = engine::run_claude_with(&d.ctx(), tid, prompt(session.is_none()), minutes, label, ClaudeOptions { resume: session, read_only, model, effort }, emit).await?;
     if session.is_some() && r.exit_code != Some(0) && crate::run::resume_missing(&r.errors) {
         emit(RunEvent { task: label.to_string(), kind: "info", text: "이전 대화를 찾지 못해 새 세션으로 시작합니다".into() });
-        return engine::run_claude_with(&d.ctx(), tid, prompt(true), minutes, label, ClaudeOptions { resume: None, read_only, model }, emit).await;
+        return engine::run_claude_with(&d.ctx(), tid, prompt(true), minutes, label, ClaudeOptions { resume: None, read_only, model, effort }, emit).await;
     }
     Ok(r)
 }
@@ -686,7 +687,7 @@ async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &
             h.push_log(&e);
             log(e);
         };
-        let r = claude_turn(d, &tid, prompt, job.session.as_deref(), d.member_minutes, &label, !job.can_write || job.final_check, settings.team.model_for(&job.role), &mut emit).await;
+        let r = claude_turn(d, &tid, prompt, job.session.as_deref(), d.member_minutes, &label, !job.can_write || job.final_check, settings.team.model_for(&job.role), settings.team.effort(), &mut emit).await;
         // 턴이 실패해도 그때까지 적은 노트는 건진다
         pull_notes(d, &tid).await;
         let r = r?;
@@ -969,7 +970,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 hh.push_log(&e);
                 log(e);
             };
-            let r = claude_turn(&d, &leader_tid, prompt, leader_session.as_deref(), LEADER_MINUTES, LEADER, true, settings.team.model_for(LEADER_SEAT), &mut emit).await;
+            let r = claude_turn(&d, &leader_tid, prompt, leader_session.as_deref(), LEADER_MINUTES, LEADER, true, settings.team.model_for(LEADER_SEAT), settings.team.effort(), &mut emit).await;
             // 리더가 라운드 사이에 정리한 노트를 저장한다
             pull_notes(&d, &leader_tid).await;
             r

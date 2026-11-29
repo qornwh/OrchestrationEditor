@@ -20,7 +20,9 @@ use crate::settings::project::{self, ProjectSettings, parse_memory};
 /// 사본에서 빼는 폴더 (빌드 산출물, 다른 저장소 정보, 이미지 설계도)
 /// 지식 문서와 팀 노트도 뺀다: 에이전트는 /home/agent/docs와 /team/notes.md로 받으므로,
 /// 작업 폴더에 또 있으면 같은 내용을 두 군데서 읽게 된다.
-pub const SKIP_DIRS: &[&str] = &[".git", "target", "src-tauri/target", "node_modules", ".orchestration/environment", ".orchestration/docs", ".orchestration/memory"];
+pub const SKIP_DIRS: &[&str] = &[".orchestration/environment", ".orchestration/docs", ".orchestration/memory"];
+/// 어느 깊이에 있든 빼는 폴더 이름 (`server/target`, `web/node_modules`처럼 하위 폴더에 생기는 빌드 산출물)
+const SKIP_NAMES: &[&str] = &[".git", "target", "node_modules", ".gradle"];
 const MAX_COPY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 400 * 1024;
 const GIT: &str = "git -c user.name=OrchestrationEditor -c user.email=agent@orchestration.local -c core.quotepath=off";
@@ -115,7 +117,20 @@ pub async fn ensure_env(ctx: &RunContext<'_>, settings: &ProjectSettings, log: &
 // ---- 호스트 폴더 다루기 ----
 
 fn skipped(rel: &str) -> bool {
-    SKIP_DIRS.iter().any(|s| rel == *s || rel.starts_with(&format!("{s}/")))
+    if SKIP_DIRS.iter().any(|s| rel == *s || rel.starts_with(&format!("{s}/"))) {
+        return true;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.iter().any(|p| SKIP_NAMES.contains(p)) {
+        return true;
+    }
+    // Claude Code가 만든 작업 사본 (프로젝트를 통째로 한 벌 더 들고 있다)
+    if parts.windows(2).any(|w| w == [".claude", "worktrees"]) {
+        return true;
+    }
+    // Tauri 모바일 프로젝트의 빌드 산출물: gen/android/**/build, gen/apple/build, gen/apple/DerivedData
+    parts.windows(2).position(|w| w[0] == "gen" && (w[1] == "android" || w[1] == "apple"))
+        .is_some_and(|i| parts[i + 2..].iter().any(|p| *p == "build" || *p == "DerivedData"))
 }
 
 /// 폴더 안 파일 목록 (상대 경로, `/` 구분). 빼는 폴더는 건너뛴다.
@@ -632,6 +647,26 @@ mod tests {
         let p = dir.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn skips_build_dirs_at_any_depth() {
+        for p in [
+            "target", "target/debug/x", "server/target/debug/x", "src-tauri/target/release/a.exe",
+            "node_modules/a/index.js", "web/node_modules/a/index.js", ".git/HEAD", "sub/.git/HEAD",
+            "src-tauri/gen/android/.gradle/8.14.3/x", "src-tauri/gen/android/app/build/outputs/a.apk",
+            "src-tauri/gen/android/buildSrc/build/kotlin/x", "src-tauri/gen/apple/build/x",
+            ".claude/worktrees/w1/src/main.rs", ".orchestration/docs/a.md",
+        ] {
+            assert!(skipped(p), "{p}");
+        }
+        for p in [
+            "src/main.rs", "src/targets.rs", "build/app.js", "web/build/index.html", "scripts/build/run.sh",
+            "src-tauri/gen/android/app/src/main/AndroidManifest.xml", "src-tauri/gen/android/build.gradle.kts",
+            "src-tauri/gen/schemas/a.json", ".claude/settings.json", ".orchestration/project.toml",
+        ] {
+            assert!(!skipped(p), "{p}");
+        }
     }
 
     #[test]

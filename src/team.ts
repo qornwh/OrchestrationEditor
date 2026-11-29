@@ -416,7 +416,19 @@ function drawTimeline() {
   if (t.pending_setup) box.append(setupPanel(t.pending_setup));
   if (t.leader_working) box.append(typing(LEADER, "생각하는 중"));
   for (const m of t.members.filter((m) => m.status === "working")) box.append(typing(m.name, "일하는 중"));
-  if (t.preparing) box.append(el("div", { className: "sys-line" }, el("span", { className: "spinner" }), "실행 환경을 준비하는 중 (처음 한 번은 5~10분)"));
+  if (t.preparing) {
+    // 처음에는 이미지를 빌드하느라 몇 분 걸린다. 멈춘 것처럼 보이지 않게 빌드의 마지막 줄을 같이 보여 준다
+    const env = logs.get("환경");
+    box.append(
+      el(
+        "div",
+        { className: "sys-line env-line" },
+        el("span", { className: "spinner" }),
+        el("span", {}, "실행 환경을 준비하는 중 (처음 한 번은 몇 분 걸립니다)"),
+        el("span", { className: "env-now num", dataset: { envNow: "" } }, env?.length ? env[env.length - 1].text : ""),
+      ),
+    );
+  }
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
@@ -1144,6 +1156,12 @@ export function initTeam() {
     const list = logs.get(ev.task) ?? [];
     list.push(ev);
     logs.set(ev.task, list);
+    if (ev.task === "환경" && current === "run" && !viewing) {
+      const line = document.querySelector<HTMLElement>("[data-env-now]");
+      if (line) line.textContent = ev.text;
+      const card = document.querySelector<HTMLElement>('[data-now="환경"]');
+      if (card) card.textContent = ev.text;
+    }
     // 카드의 "지금 하는 일" 한 줄을 바로 바꾼다 (카드 전체를 다시 그리지 않는다)
     if (ev.kind === "tool" && current === "run" && !viewing) {
       const now = document.querySelector<HTMLElement>(`[data-now="${CSS.escape(ev.task)}"]`);

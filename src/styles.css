@@ -804,6 +804,10 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 .flow-tip .ft-k { font-size: 11px; color: var(--muted); font-weight: 600; }
 .flow-tip .ft-v { white-space: pre-line; overflow-wrap: anywhere; }
 .flow-tip .ft-hint { font-size: 11px; }
+.sys-line.env-line { flex-wrap: wrap; justify-content: center; max-width: 100%; border-radius: 12px; }
+.env-now { flex-basis: 100%; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.8; }
+.env-now:empty { display: none; }
+.pitem-state.bad { background: var(--bad); }
 .timeline .msg-row.flash, .timeline .sys-line.flash { border-radius: 8px; }
 
 /* ---- 지난 실행 ---- */

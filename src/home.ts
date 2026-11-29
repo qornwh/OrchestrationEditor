@@ -313,9 +313,9 @@ function drawDots() {
     item.querySelector(".pitem-state")?.remove();
     const t = projects.get(key(item.dataset.path ?? ""))?.team;
     if (!t) return;
-    const kind = t.pending_setup || t.phase === "waiting_user" ? "ask" : t.phase === "running" ? "live" : t.phase === "review" ? "review" : "";
+    const kind = t.pending_setup || t.phase === "waiting_user" ? "ask" : t.phase === "running" ? "live" : crashOf(t) ? "bad" : t.phase === "review" ? "review" : "";
     if (!kind) return;
-    const label = kind === "ask" ? "답을 기다림" : kind === "live" ? "팀이 일하는 중" : "결과 확인 대기";
+    const label = kind === "ask" ? "답을 기다림" : kind === "live" ? "팀이 일하는 중" : kind === "bad" ? "오류로 멈춤" : "결과 확인 대기";
     const dot = el("span", { className: `pitem-state ${kind}`, title: label });
     dot.setAttribute("role", "img");
     dot.setAttribute("aria-label", label);
@@ -393,10 +393,11 @@ function readyBanner(list: Row[], projs: Proj[]): HTMLElement {
   // 답을 기다리는 팀은 "일하는 중"에 다시 세지 않는다
   const live = projs.filter((p) => p.team?.phase === "running" && !p.team.pending_setup).length;
   const waiting = projs.filter((p) => p.team?.phase === "waiting_user" || p.team?.pending_setup).length;
-  const review = projs.filter((p) => p.team?.phase === "review").length;
-  const parts = [live ? `팀 ${live}개가 일하는 중` : "", waiting ? `${waiting}개가 답을 기다림` : "", review ? `${review}개가 결과 확인을 기다림` : ""].filter(Boolean);
+  const crashed = projs.filter((p) => crashOf(p.team)).length;
+  const review = projs.filter((p) => p.team?.phase === "review").length - projs.filter((p) => p.team?.phase === "review" && crashOf(p.team)).length;
+  const parts = [live ? `팀 ${live}개가 일하는 중` : "", waiting ? `${waiting}개가 답을 기다림` : "", crashed ? `${crashed}개가 오류로 멈춤` : "", review ? `${review}개가 결과 확인을 기다림` : ""].filter(Boolean);
   if (todo.length === 0) {
-    return el("div", { className: `home-banner ${waiting || review ? "warn" : "ok"}` }, el("strong", {}, parts.length ? parts.join(" · ") : "✓ 바로 쓸 수 있습니다"), parts.length ? null : el("span", { className: "muted" }, " 프로젝트를 골라 목표를 적으면 팀이 시작합니다."));
+    return el("div", { className: `home-banner ${waiting || review || crashed ? "warn" : "ok"}` }, el("strong", {}, parts.length ? parts.join(" · ") : "✓ 바로 쓸 수 있습니다"), parts.length ? null : el("span", { className: "muted" }, " 프로젝트를 골라 목표를 적으면 팀이 시작합니다."));
   }
   return el(
     "div",

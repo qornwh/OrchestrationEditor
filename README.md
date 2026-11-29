@@ -525,4 +525,4 @@ npm run tauri bundle -- --config src-tauri/tauri.microsoftstore.conf.json
 
 ## 라이선스
 
-아직 정하지 않았습니다.
+[MIT](LICENSE)

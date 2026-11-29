@@ -439,6 +439,8 @@ pub async fn run_claude_with(
     let mut session_id: Option<String> = None;
     let mut errors = String::new();
     let mut usage = super::Usage::default();
+    // 마지막 결과 줄 뒤에 온 모델 응답들의 사용량 (응답 ID → 사용량). 결과 줄이 오면 비운다
+    let mut pending: std::collections::HashMap<String, super::Usage> = std::collections::HashMap::new();
     let mut keep_error = |text: &str| {
         errors.push_str(text.trim());
         errors.push('\n');
@@ -461,12 +463,19 @@ pub async fn run_claude_with(
             if let Some(id) = super::session_id_of(line) {
                 session_id = Some(id);
             }
+            // 결과 줄은 한 번 실행에 여러 번 나올 수 있다: 사용량은 모두 더하고, 보고는 내용이 있는 마지막 것을 쓴다
             if let Some(u) = super::usage_of(line) {
-                usage = u;
+                usage.add_result(&u);
+                pending.clear();
+            } else if let Some((id, u)) = super::message_usage_of(line) {
+                // 결과 줄이 오기 전에 끊길 때를 대비해, 모델 응답마다 붙는 사용량을 따로 모아 둔다
+                pending.insert(id, u);
             }
             for e in parse_stream_line(label, line) {
                 if e.kind == "result" {
-                    report = e.text.clone();
+                    if !e.text.trim().is_empty() {
+                        report = e.text.clone();
+                    }
                 } else if e.kind == "error" {
                     keep_error(&e.text);
                 }
@@ -474,6 +483,10 @@ pub async fn run_claude_with(
             }
         })
         .await?;
+    // 시간 초과·중지·한도로 결과 줄 없이 끝났으면, 모아 둔 응답별 사용량으로 그 턴을 센다
+    for u in pending.values() {
+        usage.add(u);
+    }
     if result.secret_leak_detected {
         emit(RunEvent { task: label.to_string(), kind: "error", text: "출력에 토큰이 나타나 가렸습니다".into() });
     }

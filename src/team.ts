@@ -196,15 +196,15 @@ export function shortCount(n: number): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
-/** "토큰 1.20M · 약 $1.84" (기록이 없으면 빈 문자열) */
+/** "토큰 1.20M" (기록이 없으면 빈 문자열) */
 function usageText(u?: Usage | null): string {
-  if (!u || (tokenTotal(u) === 0 && u.cost_usd === 0)) return "";
-  return `토큰 ${shortCount(tokenTotal(u))} · 약 $${u.cost_usd.toFixed(2)}`;
+  if (!u || tokenTotal(u) === 0) return "";
+  return `토큰 ${shortCount(tokenTotal(u))}`;
 }
 
 /** 마우스를 올리면 보이는 내역 */
 function usageDetail(u: Usage): string {
-  return `새 입력 ${shortCount(u.input)} · 캐시 읽기 ${shortCount(u.cache_read)} · 캐시 쓰기 ${shortCount(u.cache_write)} · 출력 ${shortCount(u.output)} · 모델 호출 ${u.calls}번\n비용은 API 요금 기준 환산값입니다 (구독 계정이면 실제 청구액이 아닙니다)`;
+  return `새 입력 ${shortCount(u.input)} · 캐시 읽기 ${shortCount(u.cache_read)} · 캐시 쓰기 ${shortCount(u.cache_write)} · 출력 ${shortCount(u.output)} · 모델 호출 ${u.calls}번`;
 }
 
 function usageChip(u?: Usage | null): HTMLElement | null {
@@ -725,7 +725,7 @@ async function drawHistory() {
   const rows = items.map((it) => {
     const badge = it.limit ? "한도로 멈춤" : it.stopped ? "중지됨" : it.applied ? `${it.applied}개 반영` : "끝남";
     const who = it.members.length ? ` (${it.members.slice(0, 4).join(", ")}${it.members.length > 4 ? " …" : ""})` : "";
-    const used = it.tokens ? ` · 토큰 ${shortCount(it.tokens)} · 약 $${it.cost_usd.toFixed(2)}` : "";
+    const used = it.tokens ? ` · 토큰 ${shortCount(it.tokens)}` : "";
     const b = el(
       "button",
       { type: "button", className: "history-item" },

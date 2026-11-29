@@ -42,7 +42,6 @@ let ticker: number | undefined;
 const key = (p: string) => p.toLowerCase();
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 const isLive = (t: TeamState | null) => !!t && (t.phase === "running" || t.phase === "waiting_user");
-const money = (n: number) => `약 $${n.toFixed(2)}`;
 
 // ---- 불러오기 ----
 
@@ -149,7 +148,7 @@ function dayBars(list: Proj[]): HTMLElement[] {
     const date = new Date(d.at * 1000);
     const today = i === data.length - 1;
     const label = `${date.getMonth() + 1}월 ${date.getDate()}일 (${week[date.getDay()]})`;
-    const text = d.sum.tokens ? `토큰 ${shortCount(d.sum.tokens)} · ${money(d.sum.cost)} · 실행 ${d.sum.runs}개` : "사용 없음";
+    const text = d.sum.tokens ? `토큰 ${shortCount(d.sum.tokens)} · 실행 ${d.sum.runs}개` : "사용 없음";
     const bar = el("span", { className: "day-fill" });
     // 조금이라도 쓴 날은 막대가 보이게 최소 높이를 준다
     bar.style.height = d.sum.tokens ? `${Math.max(4, Math.round((d.sum.tokens / max) * 100))}%` : "0";
@@ -172,7 +171,7 @@ function stat(label: string, s: Sum, sub: string, strong = false): HTMLElement {
     { className: `stat${strong ? " live" : ""}` },
     el("span", { className: "muted small" }, label),
     el("strong", { className: "stat-num num" }, s.tokens ? shortCount(s.tokens) : "0"),
-    el("span", { className: "muted small num" }, s.tokens ? `토큰 · ${money(s.cost)}` : "토큰"),
+    el("span", { className: "muted small num" }, "토큰"),
     el("span", { className: "muted small" }, sub),
   );
 }
@@ -219,7 +218,7 @@ function recentRuns(list: Proj[]): HTMLElement[] {
     .slice(0, 5)
     .map(({ p, h }) => {
       const badge = h.limit ? "한도로 멈춤" : h.stopped ? "중지됨" : h.applied ? `${h.applied}개 반영` : "끝남";
-      const used = h.tokens ? ` · 토큰 ${shortCount(h.tokens)} · ${money(h.cost_usd)}` : "";
+      const used = h.tokens ? ` · 토큰 ${shortCount(h.tokens)}` : "";
       const b = el(
         "button",
         { type: "button", className: "history-item" },
@@ -279,8 +278,8 @@ function projectCard(p: Proj): HTMLElement {
       el(
         "div",
         { className: "hp-facts muted small num" },
-        el("span", {}, !now ? "이번 실행 없음" : now.tokens ? `이번 실행 토큰 ${shortCount(now.tokens)} · ${money(now.cost)}` : "이번 실행 사용량 기록 없음"),
-        el("span", {}, `${past.tokens ? `누적 토큰 ${shortCount(past.tokens)} · ${money(past.cost)} · ` : ""}지난 실행 ${p.history.length}개`),
+        el("span", {}, !now ? "이번 실행 없음" : now.tokens ? `이번 실행 토큰 ${shortCount(now.tokens)}` : "이번 실행 사용량 기록 없음"),
+        el("span", {}, `${past.tokens ? `누적 토큰 ${shortCount(past.tokens)} · ` : ""}지난 실행 ${p.history.length}개`),
       ),
       el("div", { className: `hp-build small ${buildClass || "muted"}` }, el("span", { className: "muted" }, "빌드 "), buildText),
       buildTail(p),
@@ -430,7 +429,7 @@ function drawSide() {
   side.classList.toggle("asking", waiting);
   side.replaceChildren(
     ...(live ? [el("span", { className: "side-live" }, waiting ? "● 답을 기다리는 팀이 있습니다" : `● 팀 ${live}개 일하는 중`)] : []),
-    el("span", {}, sum.today.tokens ? `오늘 토큰 ${shortCount(sum.today.tokens)} · ${money(sum.today.cost)}` : "오늘 사용량 없음"),
+    el("span", {}, sum.today.tokens ? `오늘 토큰 ${shortCount(sum.today.tokens)}` : "오늘 사용량 없음"),
   );
 }
 

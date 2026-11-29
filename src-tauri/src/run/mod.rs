@@ -225,17 +225,24 @@ impl Usage {
         self.total() == 0 && self.cost_usd == 0.0
     }
 
-    /// 기록에 남길 한 줄 (예: "토큰 1.2M (입력 3k · 캐시 읽기 1.1M · 캐시 쓰기 80k · 출력 12k) · 약 $1.84")
+    /// 기록에 남길 한 줄 (예: "토큰 1.2M (입력 3k · 캐시 읽기 1.1M · 캐시 쓰기 80k · 출력 12k)")
     pub fn summary(&self) -> String {
         format!(
-            "토큰 {} (입력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 출력 {}) · 약 ${:.2}",
+            "토큰 {} (입력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 출력 {})",
             short_count(self.total()),
             short_count(self.input),
             short_count(self.cache_read),
             short_count(self.cache_write),
             short_count(self.output),
-            self.cost_usd
         )
+    }
+
+    /// 같은 실행에서 나온 결과 줄을 하나 더 합친다. 토큰과 호출 수는 더하고,
+    /// 비용은 Claude가 세션 누적값으로 주므로 더하지 않고 가장 큰 값을 남긴다.
+    pub fn add_result(&mut self, o: &Usage) {
+        let cost = self.cost_usd.max(o.cost_usd);
+        self.add(o);
+        self.cost_usd = cost;
     }
 }
 
@@ -248,20 +255,52 @@ fn short_count(n: u64) -> String {
 }
 
 /// stream-json의 result 줄에서 사용량을 꺼낸다 (다른 줄이면 None).
+///
+/// 결과 줄의 `usage`는 주 대화가 쓴 토큰만 센다. 하위 에이전트(Agent 도구)가 쓴 토큰은 빠져 있다.
+/// `model_usage_since_last_result`는 지난 결과 줄 뒤로 쓴 토큰을 모델별로, 하위 에이전트까지 넣어 알려 주므로
+/// 있으면 그것을 모두 더해 쓴다. (`modelUsage`는 세션 누적값이라 턴 사용량으로 쓸 수 없다.)
+/// 한 번 실행에 결과 줄이 여러 번 나올 수 있다 (뒤에서 돌던 하위 에이전트가 끝나 주 대화가 다시 깨어날 때).
+/// 부르는 쪽에서 `Usage::add_result`로 합친다.
 pub fn usage_of(line: &str) -> Option<Usage> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v.get("type").and_then(|t| t.as_str()) != Some("result") {
         return None;
     }
-    let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(|x| x.as_u64()).unwrap_or(0);
+    let since = v.get("model_usage_since_last_result").and_then(|m| m.as_object()).filter(|m| !m.is_empty());
+    let n = |k: &str, model_key: &str| match since {
+        Some(models) => models.values().map(|m| m.get(model_key).and_then(|x| x.as_u64()).unwrap_or(0)).sum(),
+        None => v.pointer(&format!("/usage/{k}")).and_then(|x| x.as_u64()).unwrap_or(0),
+    };
     Some(Usage {
+        input: n("input_tokens", "inputTokens"),
+        cache_write: n("cache_creation_input_tokens", "cacheCreationInputTokens"),
+        cache_read: n("cache_read_input_tokens", "cacheReadInputTokens"),
+        output: n("output_tokens", "outputTokens"),
+        cost_usd: v.get("total_cost_usd").and_then(|c| c.as_f64()).unwrap_or(0.0),
+        calls: v.get("num_turns").and_then(|c| c.as_u64()).unwrap_or(0),
+    })
+}
+
+/// stream-json의 assistant 줄에서 모델 응답 하나의 사용량을 꺼낸다: (응답 ID, 사용량).
+///
+/// 결과 줄 없이 끝난 턴(시간 초과, 중지, 사용량 한도)을 세는 데만 쓴다. 한 응답이 내용 블록마다 여러 줄로
+/// 나오므로 같은 ID는 한 번만 세야 한다. 출력 토큰은 응답이 끝나기 전의 값이라 실제보다 적게 잡힌다.
+pub fn message_usage_of(line: &str) -> Option<(String, Usage)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+        return None;
+    }
+    let id = v.pointer("/message/id").and_then(|x| x.as_str())?.to_string();
+    let n = |k: &str| v.pointer(&format!("/message/usage/{k}")).and_then(|x| x.as_u64()).unwrap_or(0);
+    let u = Usage {
         input: n("input_tokens"),
         cache_write: n("cache_creation_input_tokens"),
         cache_read: n("cache_read_input_tokens"),
         output: n("output_tokens"),
-        cost_usd: v.get("total_cost_usd").and_then(|c| c.as_f64()).unwrap_or(0.0),
-        calls: v.get("num_turns").and_then(|c| c.as_u64()).unwrap_or(0),
-    })
+        cost_usd: 0.0,
+        calls: 1,
+    };
+    (u.total() > 0).then_some((id, u))
 }
 
 /// stream-json 한 줄에 세션 ID가 있으면 꺼낸다 (system init, result 줄에 들어 있다).
@@ -361,8 +400,7 @@ pub fn parse_stream_line(task: &str, line: &str) -> Vec<RunEvent> {
             let text = v.get("result").and_then(|r| r.as_str()).unwrap_or("").to_string();
             let secs = v.get("duration_ms").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
             let mut out = vec![ev(if is_error { "error" } else { "result" }, text)];
-            // 기록 줄의 비용은 Claude가 준 세션 누적값이라 "세션 누적"이라고 밝혀 적는다
-            let used = usage_of(line).filter(|u| !u.is_empty()).map(|u| format!(" · {}", u.summary().replace("약 $", "세션 누적 약 $"))).unwrap_or_default();
+            let used = usage_of(line).filter(|u| u.total() > 0).map(|u| format!(" · {}", u.summary())).unwrap_or_default();
             out.push(ev("info", format!("턴 종료 · {secs:.0}초{used}")));
             out
         }
@@ -504,13 +542,46 @@ mod tests {
         let u = usage_of(line).unwrap();
         assert_eq!((u.input, u.cache_write, u.cache_read, u.output, u.calls), (100, 2000, 1_200_000, 900, 7));
         assert_eq!(u.total(), 1_203_000);
-        assert!(parse_stream_line("t", line)[1].text.contains("토큰 1.20M") && u.summary().contains("약 $1.50"));
-        assert!(parse_stream_line("t", line)[1].text.contains("세션 누적 약 $1.50"));
+        assert!(parse_stream_line("t", line)[1].text.contains("토큰 1.20M") && !u.summary().contains('$'));
         assert!(usage_of(r#"{"type":"assistant"}"#).is_none());
         let mut sum = Usage::default();
         sum.add(&u);
         sum.add(&u);
         assert_eq!((sum.output, sum.cost_usd), (1800, 3.0));
+    }
+
+    /// Claude Code 2.1.332가 실제로 낸 결과 줄을 줄인 것: 하위 에이전트를 한 번 쓴 실행에서 결과 줄이 세 번 나왔다
+    #[test]
+    fn usage_counts_subagents_and_every_result_line() {
+        // 1) 주 대화의 usage(캐시 쓰기 16408)에는 하위 에이전트가 쓴 37390이 빠져 있다
+        let first = r#"{"type":"result","result":"아직 도는 중","num_turns":2,"total_cost_usd":0.0089,"usage":{"input_tokens":4,"cache_creation_input_tokens":16408,"cache_read_input_tokens":77180,"output_tokens":163},"modelUsage":{"claude-haiku-5-5":{"inputTokens":6,"outputTokens":349,"cacheReadInputTokens":77180,"cacheCreationInputTokens":53798}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":6,"outputTokens":349,"cacheReadInputTokens":77180,"cacheCreationInputTokens":53798}}}"#;
+        // 2) 하위 에이전트가 끝나 주 대화가 다시 깨어난 턴. modelUsage는 누적값이라 쓰면 안 된다
+        let second = r#"{"type":"result","result":"4","num_turns":1,"total_cost_usd":0.0095,"usage":{"input_tokens":4,"cache_creation_input_tokens":401,"cache_read_input_tokens":47061,"output_tokens":66},"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":415,"cacheReadInputTokens":124241,"cacheCreationInputTokens":54199}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":66,"cacheReadInputTokens":47061,"cacheCreationInputTokens":401}}}"#;
+        // 3) 아무 일도 하지 않은 마지막 결과 줄
+        let third = r#"{"type":"result","result":"","num_turns":0,"total_cost_usd":0.0095,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0},"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":415,"cacheReadInputTokens":124241,"cacheCreationInputTokens":54199}},"model_usage_since_last_result":{}}"#;
+        let u1 = usage_of(first).unwrap();
+        assert_eq!((u1.input, u1.cache_write, u1.cache_read, u1.output), (6, 53798, 77180, 349), "하위 에이전트 토큰까지");
+        let mut sum = Usage::default();
+        for line in [first, second, third] {
+            sum.add_result(&usage_of(line).unwrap());
+        }
+        // 세 줄을 합치면 세션 누적값(modelUsage)과 같아야 한다
+        assert_eq!((sum.input, sum.cache_write, sum.cache_read, sum.output, sum.calls), (10, 54199, 124241, 415, 3));
+        assert_eq!(sum.cost_usd, 0.0095, "비용은 누적값이라 더하지 않는다");
+        // 여러 모델을 썼으면 모델별 값을 모두 더한다
+        let two = r#"{"type":"result","usage":{"input_tokens":1,"output_tokens":1},"model_usage_since_last_result":{"a":{"inputTokens":3,"outputTokens":10},"b":{"inputTokens":4,"outputTokens":20,"cacheReadInputTokens":5}}}"#;
+        let u = usage_of(two).unwrap();
+        assert_eq!((u.input, u.cache_read, u.output), (7, 5, 30));
+    }
+
+    #[test]
+    fn message_usage_is_read_per_response() {
+        let a = r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"output_tokens":5}}}"#;
+        let (id, u) = message_usage_of(a).unwrap();
+        assert_eq!((id.as_str(), u.input, u.cache_write, u.cache_read, u.output, u.calls), ("msg_1", 2, 300, 4000, 5, 1));
+        assert!(usage_of(a).is_none(), "결과 줄이 아니다");
+        assert!(message_usage_of(r#"{"type":"assistant","message":{"id":"msg_2","content":[]}}"#).is_none(), "사용량이 없으면 세지 않는다");
+        assert!(message_usage_of(r#"{"type":"result","usage":{"input_tokens":1}}"#).is_none());
     }
 
     #[test]

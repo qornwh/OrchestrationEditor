@@ -140,6 +140,8 @@ pub struct LeaderTurn<'a> {
     pub round: u32,
     pub max_rounds: u32,
     pub max_parallel: u32,
+    /// 지금 일하는 중인 팀원 수 (리더 차례에도 다른 팀원은 계속 일한다)
+    pub working: u32,
     /// 라운드를 다 쓴 뒤의 마무리 판단 턴인지 (새 일은 맡길 수 없고, 끝낼지만 정한다)
     pub wrap_up: bool,
     /// 첫 턴이면 규칙 전체를, 이어지는 턴이면 새 소식만 준다 (세션이 이어지므로)
@@ -198,12 +200,15 @@ pub fn leader_prompt(t: &LeaderTurn) -> String {
              - 작업자(role \"worker\"): 코드를 고친다. 필요한 만큼 투입하고, 맡길 때 하는 일로 이름을 붙인다.\n\
              - 리뷰 담당(role \"reviewer\"): 읽기 전용. finish를 true로 하면 최종 확인을 맡는다. 중간 검토를 맡길 수도 있다.\n\n\
              # 일하는 방식\n\
-             - 계획을 미리 다 정하지 말고, 라운드마다 지금 필요한 일만 맡긴다. 결과를 보고 다음 일을 정한다.\n\
+             - 계획을 미리 다 정하지 말고, 지금 필요한 일만 맡긴다. 결과를 보고 다음 일을 정한다.\n\
+             - 팀원 한 명이 끝날 때마다 당신의 차례(라운드)가 온다. 다른 팀원은 그동안 멈추지 않고 계속 일한다.\n\
+             \u{20} 일하는 중인 팀원은 그대로 두고(끝나면 보고가 온다), 빈자리에 다음 일을 맡겨 동시에 {par}명이 일하도록 채운다.\n\
+             \u{20} 한 사람이 끝나기를 기다릴 일이 아니면 기다리지 않는다. 앞 일의 결과가 꼭 필요한 일만 그 보고 뒤로 미룬다.\n\
              - 팀원 이름은 하는 일로 짓는다 (예: \"로더 담당\", \"샘플 담당\"). 같은 이름을 다시 쓰면 같은 팀원이 앞의 대화를 기억한 채 이어서 한다.\n\
-             - 서로 기대지 않는 일만 같은 라운드에 맡긴다 (한 라운드 최대 {par}명). 같은 파일을 두 팀원이 동시에 고치게 하지 않는다.\n\
+             - 동시에 일하는 팀원에게는 서로 기대지 않는 일을 맡긴다 (동시에 최대 {par}명). 같은 파일을 두 팀원이 동시에 고치게 하지 않는다.\n\
              - 팀원끼리는 서로 메시지를 보낼 수 있다. 의견이 갈리면 정리해서 결정한다.\n\
              - /workspace는 팀의 최신 작업본이다. 필요하면 직접 읽거나 명령을 실행해 확인한다 (고치지는 않는다).\n\
-             - 목표를 이뤘다고 판단하면 finish를 true로 한다. 리뷰 담당이 최종 확인한다.\n\
+             - 목표를 이뤘다고 판단하면 finish를 true로 한다. 리뷰 담당이 최종 확인한다. 일하는 중인 팀원이 있으면 그 보고를 받을 때까지 finish는 미뤄진다.\n\
              - ask_user는 사람만 정할 수 있을 때만 쓴다 (되돌리기 어려운 결정, 목표가 서로 모순될 때). 나머지는 스스로 정하고 이유를 say에 적는다.\n\n\
              # 끝내기 전에 반드시 갖출 것 (없으면 앱이 finish를 받아 주지 않는다)\n\
              - 프로젝트 루트에 BUILD.md가 있어야 한다: 사람이 자기 PC에서 그대로 따라 할 빌드·테스트·실행 명령과 결과물 경로. 없으면 작업자에게 쓰게 한다.\n\
@@ -246,6 +251,13 @@ pub fn leader_prompt(t: &LeaderTurn) -> String {
             p.push_str(&format!("- {} ({}) — {}\n", m.name, seat_label(m.role), m.status));
         }
     }
+    if !t.wrap_up {
+        let free = t.max_parallel.saturating_sub(t.working);
+        p.push_str(&format!(
+            "\n지금 {}명이 일하는 중이고 빈자리는 {free}개입니다 (동시에 최대 {}명). 일하는 중인 팀원에게는 새 일을 맡기지 않습니다. 빈자리에 서로 기대지 않는 일을 맡기세요.\n",
+            t.working, t.max_parallel
+        ));
+    }
     if t.inbox.is_empty() {
         if !t.first {
             p.push_str("\n# 새 소식\n(없음)\n");
@@ -257,7 +269,7 @@ pub fn leader_prompt(t: &LeaderTurn) -> String {
         }
     }
     if !t.changed.is_empty() {
-        p.push_str(&format!("\n# 이번 라운드에 바뀐 파일\n{}\n", t.changed.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
+        p.push_str(&format!("\n# 지난 차례 뒤로 팀 작업본에서 바뀐 파일\n{}\n", t.changed.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
     }
     if t.wrap_up {
         // 마지막 라운드 팀원 결과를 리더가 보지도 못하고 끝나는 일을 막는 턴
@@ -387,7 +399,7 @@ mod tests {
     #[test]
     fn leader_prompt_first_and_followup() {
         let roster = [RosterLine { name: "로더 담당", role: "worker", status: "쉬는 중" }];
-        let first = leader_prompt(&LeaderTurn { goal: "CLI", roster: &[], inbox: &[], changed: &[], round: 1, max_rounds: 5, max_parallel: 2, wrap_up: false, first: true, notes: "- 로더는 crates/dc-loader" });
+        let first = leader_prompt(&LeaderTurn { goal: "CLI", roster: &[], inbox: &[], changed: &[], round: 1, max_rounds: 5, max_parallel: 2, working: 0, wrap_up: false, first: true, notes: "- 로더는 crates/dc-loader" });
         assert!(first.contains("고정 역할") && first.contains("role \"reviewer\"") && first.contains("최대 2명") && first.contains("라운드 1 / 5"));
         assert!(first.contains("/team/cache") && first.contains("- 로더는 crates/dc-loader"), "첫 턴에 메모리 규칙과 노트");
         assert!(first.contains("setup.mcp") && first.contains("${GITHUB_TOKEN}") && first.contains("setup.skills"), "도구·스킬을 스스로 갖추는 규칙");
@@ -403,13 +415,16 @@ mod tests {
             max_rounds: 5,
             wrap_up: false,
             max_parallel: 2,
+            working: 1,
             first: false,
             notes: "- 로더는 crates/dc-loader",
         });
         assert!(!next.contains("일하는 방식") && !next.contains("지금 노트"), "이어지는 턴은 규칙·노트를 반복하지 않음");
         assert!(next.contains("로더 담당 (작업자) — 쉬는 중") && next.contains("로더 담당: 끝났습니다") && next.contains("crates/dc-loader/src/lib.rs"));
+        assert!(next.contains("지금 1명이 일하는 중이고 빈자리는 1개"), "리더 차례마다 일하는 팀원 수와 빈자리를 알린다");
+        assert!(first.contains("끝날 때마다 당신의 차례"), "한 명이 끝날 때마다 리더 차례가 온다는 규칙");
         // 마무리 턴: 새 일은 못 맡기고 끝낼지만 정한다
-        let wrap = leader_prompt(&LeaderTurn { goal: "CLI", roster: &roster, inbox: &[], changed: &[], round: 6, max_rounds: 5, max_parallel: 2, wrap_up: true, first: false, notes: "" });
+        let wrap = leader_prompt(&LeaderTurn { goal: "CLI", roster: &roster, inbox: &[], changed: &[], round: 6, max_rounds: 5, max_parallel: 2, working: 0, wrap_up: true, first: false, notes: "" });
         assert!(wrap.contains("마무리 판단") && wrap.contains("assign은 무시") && !wrap.contains("라운드 6 / 5"));
     }
 

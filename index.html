@@ -110,8 +110,8 @@
               <button type="button" role="tab" data-pane="team">팀원</button>
               <button type="button" role="tab" data-pane="flow">흐름</button>
             </div>
-            <div class="team-main">
-            <div class="team-chat">
+            <div id="team-main" class="team-main">
+            <div id="team-chat" class="team-chat">
               <div class="chat-head">
                 <div class="muted small">목표</div>
                 <!-- 긴 목표는 세 줄까지만 보이고, 누르면 펼친다 (대화 칸을 덜 차지하게) -->
@@ -128,10 +128,14 @@
                 <button type="submit" class="primary">보내기</button>
               </form>
             </div>
+            <!-- 대화 | 작업 흐름 너비 손잡이 (둘이 나란히 놓이는 넓은 창에서만 보인다) -->
+            <div id="resize-chat" class="col-resizer" role="separator" aria-orientation="vertical" aria-label="대화와 작업 흐름 너비" title="끌어서 너비 조절 · 두 번 누르면 처음대로" tabindex="0"></div>
             <!-- 작업 흐름 (DAG): 라운드별로 리더 결정 → 팀원이 한 일 → 다음 결정. 칸에 마우스를 올리면 작업 내용 -->
             <div id="team-flow" class="team-flow"></div>
             </div>
-            <aside class="team-side" aria-label="팀원">
+            <!-- 왼쪽 | 팀원 칸 너비 손잡이 -->
+            <div id="resize-side" class="col-resizer" role="separator" aria-orientation="vertical" aria-label="팀원 칸 너비" title="끌어서 너비 조절 · 두 번 누르면 처음대로" tabindex="0"></div>
+            <aside id="team-side" class="team-side" aria-label="팀원">
               <div class="side-status">
                 <div id="team-status" class="status-line"></div>
                 <button id="team-stop" type="button" class="danger">중지</button>
@@ -318,7 +322,13 @@
               <p class="hint">토큰은 입력(캐시 읽기·쓰기 포함)과 출력을 더한 수이고, 팀원이 부린 하위 에이전트가 쓴 것도 들어갑니다. 기간은 실행을 시작한 날짜로 나눕니다.</p>
             </div>
             <div class="panel">
-              <div class="panel-head"><h2>앱 상태</h2></div>
+              <div class="panel-head">
+                <h2>앱 상태</h2>
+                <span class="status-tools">
+                  <button type="button" class="link" id="home-copy" title="버전과 준비 상태를 글로 복사합니다. 토큰과 폴더 경로는 들어가지 않습니다.">상태 복사</button>
+                  <button type="button" class="link" id="home-issue" title="GitHub의 문제 신고 페이지를 브라우저로 엽니다.">문제 신고</button>
+                </span>
+              </div>
               <div id="home-status" class="status-rows"></div>
             </div>
           </div>

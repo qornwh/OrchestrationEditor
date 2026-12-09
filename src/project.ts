@@ -32,16 +32,22 @@ const SECTIONS: SectionSpec[] = [
   {
     title: "실행 환경",
     // 컨테이너 이미지는 .orchestration/environment/Dockerfile로만 만든다 (예전 "이미지" 칸은 쓰이지 않아 뺐다)
-    desc: "작업 컨테이너는 프로젝트의 .orchestration/environment/Dockerfile로 만든 이미지로 돌아갑니다. 이미지 준비는 작업 컨테이너 탭에서 합니다. 여기서는 그 컨테이너의 네트워크와 자원을 정합니다.",
+    desc: "작업 컨테이너는 프로젝트의 .orchestration/environment/Dockerfile로 만든 이미지로 돌아갑니다. 이미지 준비는 작업 컨테이너 탭에서 합니다. 여기서는 그 컨테이너의 메모리와 CPU를 정합니다.",
     fields: [
       {
         field: "environment.network",
         label: "네트워크 허용 목록",
         kind: "lines",
         placeholder: "예: pypi.org",
-        hint: "한 줄에 호스트 이름 하나",
+        hint: "한 줄에 호스트 이름 하나. 팀이 접속할 곳을 적어 두는 기록이고, 지금은 접속을 막지 않습니다. 컨테이너는 인터넷 어디든 나갈 수 있습니다.",
       },
-      { field: "environment.memory", label: "메모리", kind: "text", placeholder: "4GiB" },
+      {
+        field: "environment.memory",
+        label: "메모리",
+        kind: "text",
+        placeholder: "4GiB",
+        hint: "컨테이너 하나가 쓸 수 있는 최대치. 숫자만 적으면 GiB로 저장합니다 (예: 16 → 16GiB)",
+      },
       { field: "environment.cpus", label: "CPU", kind: "number" },
     ],
   },
@@ -152,6 +158,8 @@ const EFFORT_CHOICES = [
 
 const MODEL_CHOICES = [
   { value: "opus", label: "Opus · 가장 강함" },
+  // Fable은 별칭이 없어 전체 모델 ID로 넘긴다
+  { value: "claude-fable-5-2", label: "Fable 5.2" },
   { value: "sonnet", label: "Sonnet · 빠르고 저렴" },
   { value: "haiku", label: "Haiku · 가장 가벼움" },
 ];

@@ -7,6 +7,7 @@
 //
 // 팀 상태는 team-state 이벤트로 받아 저절로 바뀐다. 왼쪽 아래의 사용량 한 줄도 여기서 그린다.
 import { getVersion } from "@tauri-apps/api/app";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 import { api, errorText, type CredentialOverview, type EngineStatus, type HistoryItem, type RemoteStatus, type SnapshotLocation, type TeamState } from "./api";
 import { $, busy, el, formatBytes } from "./dom";
@@ -370,8 +371,86 @@ function rows(): Row[] {
   });
   const s = status.snapshot;
   if (s) out.push({ name: "환경 스냅샷", level: "ok", label: `${s.count}개`, detail: s.count ? `${formatBytes(s.bytes)} · ${s.dir}` : `아직 없음 · ${s.dir}`, action: { label: "위치 바꾸기", run: () => show("app") } });
-  out.push({ name: "앱 버전", level: "ok", label: status.version ? `v${status.version}` : "-", detail: "OrchestrationEditor", action: { label: "사용법", run: () => show("help") } });
+  out.push(versionRow());
   return out;
+}
+
+// ---- 새 버전 확인 ----
+// 누를 때만 GitHub에 묻는다. 앱이 스스로 접속하지 않는다.
+
+const RELEASES = "https://github.com/qornwh/OrchestrationEditor/releases";
+const LATEST_API = "https://api.github.com/repos/qornwh/OrchestrationEditor/releases/latest";
+
+type Update = { kind: "idle" } | { kind: "latest" } | { kind: "new"; tag: string; url: string } | { kind: "error"; text: string };
+let update: Update = { kind: "idle" };
+
+/** "v0.2.0" 같은 태그가 지금 버전보다 새것인가 */
+export function isNewer(tag: string, now: string): boolean {
+  const nums = (v: string) => v.replace(/^v/i, "").split(/[.+-]/).map((n) => parseInt(n, 10) || 0);
+  const [a, b] = [nums(tag), nums(now)];
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return false;
+}
+
+async function checkUpdate() {
+  try {
+    const res = await fetch(LATEST_API, { headers: { Accept: "application/vnd.github+json" } });
+    if (!res.ok) throw new Error(res.status === 403 || res.status === 429 ? "GitHub가 잠시 요청을 막았습니다. 조금 뒤에 다시 눌러 주세요." : `GitHub 응답 ${res.status}`);
+    const body = (await res.json()) as { tag_name?: string; html_url?: string };
+    const tag = body.tag_name ?? "";
+    if (!tag) throw new Error("릴리스 정보를 읽지 못했습니다.");
+    // 주소는 응답을 그대로 믿지 않고, 이 저장소의 릴리스 주소일 때만 쓴다
+    const url = body.html_url?.startsWith(`${RELEASES}/`) ? body.html_url : RELEASES;
+    update = isNewer(tag, status.version) ? { kind: "new", tag, url } : { kind: "latest" };
+  } catch (e) {
+    update = { kind: "error", text: e instanceof TypeError ? "인터넷에 연결할 수 없습니다." : errorText(e) };
+  }
+  draw();
+}
+
+/** 문제를 알릴 때 붙여 넣을 글. 토큰, 폴더 경로, 프로젝트 이름은 넣지 않는다 */
+export function statusReport(): string {
+  const e = status.engine;
+  const list = [...projects.values()];
+  const count = (f: (p: Proj) => boolean) => list.filter(f).length;
+  const os = /Windows NT [\d.]+|Mac OS X [\d_.]+|Android [\d.]+|Linux/.exec(navigator.userAgent)?.[0] ?? "알 수 없음";
+  const webview = /Edg\/([\d.]+)/.exec(navigator.userAgent)?.[1];
+  return [
+    `OrchestrationEditor ${status.version ? `v${status.version}` : "(버전 모름)"}`,
+    `OS: ${os}${webview ? ` · WebView2 ${webview}` : ""}`,
+    `Docker: ${e?.reachable ? ["연결됨", e.version && `엔진 ${e.version}`, e.os].filter(Boolean).join(" · ") : `연결 안 됨${e?.error ? ` (${e.error})` : ""}`}`,
+    `Claude 토큰: ${status.creds?.items.find((c) => c.provider === "claude")?.saved ? "저장됨" : "없음"}`,
+    `모바일 접속: ${status.remote?.running ? "켜짐" : "꺼짐"}`,
+    `환경 스냅샷: ${status.snapshot ? `${status.snapshot.count}개` : "-"}`,
+    `프로젝트: ${list.length}개 · 일하는 팀 ${count((p) => p.team?.phase === "running")} · 답을 기다림 ${count((p) => p.team?.phase === "waiting_user" || !!p.team?.pending_setup)} · 오류로 멈춤 ${count((p) => !!crashOf(p.team))}`,
+  ].join("\n");
+}
+
+async function copyStatus(b: HTMLButtonElement) {
+  const text = statusReport();
+  let ok = true;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    ok = false;
+  }
+  const old = "상태 복사";
+  b.textContent = ok ? "복사했습니다" : "복사하지 못했습니다";
+  window.setTimeout(() => (b.textContent = old), 2000);
+}
+
+function versionRow(): Row {
+  const label = status.version ? `v${status.version}` : "-";
+  const check = { label: "새 버전 확인", run: (b: HTMLButtonElement) => void busy(b, checkUpdate) };
+  if (update.kind === "new") {
+    const { tag, url } = update;
+    return { name: "앱 버전", level: "off", label, detail: `새 버전 ${tag}이 나왔습니다. 설치 파일을 받아 실행하면 지금 것 위에 설치됩니다.`, action: { label: "받으러 가기", run: () => void openUrl(url) } };
+  }
+  if (update.kind === "latest") return { name: "앱 버전", level: "ok", label, detail: "최신 버전입니다.", action: check };
+  if (update.kind === "error") return { name: "앱 버전", level: "ok", label, detail: `확인하지 못했습니다: ${update.text}`, action: { ...check, label: "다시 확인" } };
+  return { name: "앱 버전", level: "ok", label, detail: "누를 때만 GitHub에서 새 버전을 확인합니다.", action: check };
 }
 
 function statusRow(r: Row): HTMLElement {
@@ -483,6 +562,9 @@ export function initHome() {
   const refresh = $<HTMLButtonElement>("home-refresh");
   refresh.addEventListener("click", () => busy(refresh, renderHome));
   $("side-usage").addEventListener("click", () => show("home"));
+  const copy = $<HTMLButtonElement>("home-copy");
+  copy.addEventListener("click", () => void copyStatus(copy));
+  $("home-issue").addEventListener("click", () => void openUrl(`${RELEASES.replace(/releases$/, "issues")}/new`));
   document.addEventListener("tabs-rendered", drawDots);
   // 마법사에서 토큰을 넣거나 닫으면 준비 안내를 다시 읽는다
   document.addEventListener("setup-changed", () => void renderHome());

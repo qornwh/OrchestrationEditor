@@ -1,9 +1,10 @@
-//! 팀 실행 루프. 한 라운드 = 리더 턴 → (리더가 맡긴) 팀원 턴들.
+//! 팀 실행 루프. 한 라운드 = 리더 차례 한 번.
 //!
 //! ```text
-//! 실행 환경 준비 → 라운드 1: 리더가 상황 판단·지시 → 팀원들이 동시에 작업·보고·메시지
-//!                → 라운드 2: 리더가 보고와 메시지를 보고 다음 지시 → …
-//!                → 리더가 끝났다고 판단 → 리뷰 담당이 확인 → 통과하면 결과 확인 단계
+//! 실행 환경 준비 → 라운드 1: 리더가 상황 판단·지시 → 팀원들이 동시에 일을 시작
+//!                → 팀원 한 명이 끝나면 라운드 2: 리더가 그 보고를 보고 빈자리에 다음 일을 맡김
+//!                  (다른 팀원은 그동안 멈추지 않고 계속 일한다) → …
+//!                → 리더가 끝났다고 판단 + 일하는 팀원이 없음 → 리뷰 담당이 확인 → 통과하면 결과 확인 단계
 //! ```
 //! 팀원이 고친 파일은 턴이 끝날 때 팀 작업본(임시 사본)에 합친다. 다음 턴에는 모두가 그 작업본에서 시작한다.
 
@@ -576,10 +577,13 @@ struct MemberJob {
     session: Option<String>,
     container: String,
     team: Vec<String>,
+    /// 이 일을 맡긴 리더 차례 (보고를 그 차례의 지시에 붙여 보여 준다)
+    round: u32,
 }
 
 struct MemberOutcome {
     name: String,
+    round: u32,
     body: String,
     actions: protocol::MemberActions,
     merged: Vec<String>,
@@ -634,6 +638,7 @@ async fn claude_turn(
 async fn member_turn(h: &TeamHandle, d: &TeamDriver, job: MemberJob, settings: &ProjectSettings, image: &str) -> MemberOutcome {
     let mut out = MemberOutcome {
         name: job.name.clone(),
+        round: job.round,
         body: String::new(),
         actions: Default::default(),
         merged: vec![],
@@ -802,6 +807,112 @@ fn resume_brief(s: &TeamState) -> String {
     b
 }
 
+/// 지금 일하는 팀원 턴들.
+/// 예전에는 맡긴 팀원이 **모두** 끝나야 리더가 다음 일을 정해서, 먼저 끝난 팀원이 가장 늦은 팀원을 기다리며 놀았다
+/// (기록상 팀원 시간의 절반 이상). 이제는 한 명이 끝날 때마다 리더 차례가 오고, 나머지는 그동안 계속 일한다.
+struct Crew {
+    running: tokio::task::JoinSet<MemberOutcome>,
+    /// 동시 실행 수가 차서 아직 시작하지 못한 일 (자리가 나면 리더 차례 없이 바로 시작한다)
+    queued: std::collections::VecDeque<MemberJob>,
+    /// 누군가 사용량 한도에 걸렸으면 그 안내 (같은 계정이라 다른 팀원도 곧 걸리므로 새 턴을 띄우지 않는다)
+    limit: Option<String>,
+    max_parallel: usize,
+}
+
+/// 팀원 결과를 받아 둘 곳 (리더의 다음 차례에 전한다)
+struct Inbox<'a> {
+    changed: &'a mut Vec<String>,
+    leader: &'a mut Vec<String>,
+}
+
+impl Crew {
+    fn new(max_parallel: u32) -> Self {
+        Self { running: tokio::task::JoinSet::new(), queued: Default::default(), limit: None, max_parallel: max_parallel.max(1) as usize }
+    }
+
+    fn busy(&self) -> bool {
+        !self.running.is_empty() || !self.queued.is_empty()
+    }
+
+    fn working(&self) -> usize {
+        self.running.len() + self.queued.len()
+    }
+
+    fn push(&mut self, job: MemberJob) {
+        self.queued.push_back(job);
+    }
+
+    /// 빈자리만큼 기다리던 일을 시작한다
+    fn fill(&mut self, h: &Arc<TeamHandle>, d: &TeamDriver, settings: &ProjectSettings, image: &str) {
+        while self.limit.is_none() && !h.cancel.load(Ordering::SeqCst) && self.running.len() < self.max_parallel {
+            let Some(job) = self.queued.pop_front() else { break };
+            let (hh, dd, ss, ii) = (h.clone(), d.clone(), settings.clone(), image.to_string());
+            self.running.spawn(async move { member_turn(&hh, &dd, job, &ss, &ii).await });
+        }
+    }
+
+    fn record(&mut self, h: &TeamHandle, d: &TeamDriver, res: Result<MemberOutcome, tokio::task::JoinError>, inbox: &mut Inbox) {
+        let Ok(out) = res else { return };
+        inbox.changed.extend(out.merged.iter().cloned());
+        record_outcome(h, d, &out, inbox.leader);
+        self.limit = self.limit.take().or(out.limit.clone());
+    }
+
+    /// 이미 끝난 턴의 결과를 기다리지 않고 거둔다
+    fn harvest(&mut self, h: &TeamHandle, d: &TeamDriver, inbox: &mut Inbox) {
+        while let Some(res) = self.running.try_join_next() {
+            self.record(h, d, res, inbox);
+        }
+    }
+
+    /// 팀원 한 명이 끝나거나, 사람이 말을 걸거나, 중지될 때까지 기다린다. 끝난 결과는 모두 거두고 빈자리를 채운다.
+    async fn wait_one(&mut self, h: &Arc<TeamHandle>, d: &TeamDriver, settings: &ProjectSettings, image: &str, inbox: &mut Inbox<'_>) {
+        loop {
+            if self.running.is_empty() {
+                break;
+            }
+            tokio::select! {
+                res = self.running.join_next() => {
+                    if let Some(res) = res {
+                        self.record(h, d, res, inbox);
+                    }
+                    break;
+                }
+                // 깨우는 신호를 놓쳐도 곧 다시 확인한다
+                _ = tokio::time::timeout(std::time::Duration::from_secs(2), h.wake.notified()) => {
+                    if h.cancel.load(Ordering::SeqCst) || h.user_inbox.lock().map(|v| !v.is_empty()).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.harvest(h, d, inbox);
+        self.fill(h, d, settings, image);
+    }
+
+    /// 일하는 팀원이 모두 끝날 때까지 기다리고, 시작하지 못한 일은 "대기"로 돌려놓는다 (이어서 하면 리더가 다시 맡긴다)
+    async fn drain(&mut self, h: &TeamHandle, d: &TeamDriver, inbox: &mut Inbox<'_>) {
+        while let Some(res) = self.running.join_next().await {
+            self.record(h, d, res, inbox);
+        }
+        let not_started: Vec<MemberJob> = self.queued.drain(..).collect();
+        if !not_started.is_empty() {
+            notify(h, d, |s| {
+                for j in not_started {
+                    if let Some(m) = s.member_mut(&j.name) {
+                        m.status = MemberStatus::Idle;
+                        m.turns = m.turns.saturating_sub(1);
+                        // 꺼내 두었던 받은 메시지를 되돌린다
+                        let mut inbox = j.inbox;
+                        inbox.append(&mut m.inbox);
+                        m.inbox = inbox;
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// 팀 루프. `resume`이 true면 멈췄던 팀을 그대로(팀원·대화·작업본·세션) 다음 라운드부터 이어 간다.
 pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
     let finish_with = |h: &TeamHandle, d: &TeamDriver, note: Option<String>, limit: Option<String>| {
@@ -874,10 +985,13 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         return bail(&h, &d, format!("프로젝트 메모리를 준비하지 못했습니다: {e}"));
     }
 
-    // 이어서 하기: 멈춘 라운드 다음부터, 앱 설정의 라운드 수만큼 더 돈다
+    // 이어서 하기: 멈춘 라운드 다음부터, 앱 설정의 라운드 수만큼 더 돈다.
+    // 라운드 = 리더 차례 한 번. 팀원 한 명이 끝날 때마다 리더 차례가 오므로, 예전(모두 끝나야 한 라운드)과
+    // 같은 양의 일을 하도록 설정값에 동시 실행 수를 곱한다
     let before = h.snapshot();
     let start_round = if resume { before.round } else { 0 };
-    let last_round = start_round + d.max_rounds;
+    let last_round = start_round + d.max_rounds * d.max_parallel.max(1);
+    let mut crew = Crew::new(d.max_parallel);
     let mut leader_session: Option<String> = if resume { before.leader_session.clone() } else { None };
     let mut leader_inbox: Vec<String> = if resume { vec![format!("{SYSTEM}: {}", resume_brief(&before))] } else { vec![] };
     notify(&h, &d, |s| {
@@ -893,12 +1007,39 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
     // 마지막 라운드 다음에 리더 턴을 한 번 더 둔다 (마무리 판단). 이 턴이 없으면 마지막 라운드의
     // 팀원 결과를 리더가 보지 못하고, 끝내기·최종 확인 없이 라운드 한도로만 멈춘다.
     let mut wrapped = false;
+    // 팀을 멈출 때는 일하던 팀원이 하던 턴을 마치고 고친 것을 합칠 때까지 기다린다 (중간에 끊으면 작업이 사라진다)
+    macro_rules! stop {
+        ($note:expr, $limit:expr) => {{
+            if crew.busy() {
+                notify(&h, &d, |s| {
+                    s.push(SYSTEM, None, MsgKind::System, "팀을 멈춥니다. 일하는 팀원이 지금 턴을 마치면 멈춥니다");
+                });
+            }
+            crew.drain(&h, &d, &mut Inbox { changed: &mut changed_this_round, leader: &mut leader_inbox }).await;
+            return finish_with(&h, &d, $note, $limit);
+        }};
+    }
     for round in start_round + 1..=last_round + 1 {
         if h.cancel.load(Ordering::SeqCst) {
             break;
         }
         let wrap_up = round > last_round;
         wrapped = wrap_up;
+        {
+            let mut inbox = Inbox { changed: &mut changed_this_round, leader: &mut leader_inbox };
+            if wrap_up {
+                // 마무리 판단은 모두의 결과를 보고 한다
+                crew.drain(&h, &d, &mut inbox).await;
+            } else {
+                crew.harvest(&h, &d, &mut inbox);
+            }
+        }
+        if let Some(l) = crew.limit.clone() {
+            stop!(None, Some(l));
+        }
+        if h.cancel.load(Ordering::SeqCst) {
+            break;
+        }
         for u in take_user_messages(&h) {
             leader_inbox.push(format!("{USER}: {u}"));
         }
@@ -929,16 +1070,18 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             s.leader_started = Some(crate::run::session::now());
         });
         let snapshot = h.snapshot();
-        let roster: Vec<RosterLine> = snapshot
+        let statuses: Vec<String> = snapshot
             .members
             .iter()
-            .map(|m| RosterLine { name: &m.name, role: &m.role, status: match m.status {
-                    MemberStatus::Failed => "지난 턴 실패",
-                    MemberStatus::Limited => "지난 턴이 사용량 한도로 끊김",
-                    _ => "쉬는 중",
-                },
+            .map(|m| match m.status {
+                MemberStatus::Failed => "지난 턴 실패".to_string(),
+                MemberStatus::Limited => "지난 턴이 사용량 한도로 끊김".to_string(),
+                MemberStatus::Working => format!("일하는 중 (맡은 일: {})", truncate(&m.task.replace('\n', " "), 120)),
+                MemberStatus::Idle => "쉬는 중".to_string(),
             })
             .collect();
+        let roster: Vec<RosterLine> = snapshot.members.iter().zip(&statuses).map(|(m, st)| RosterLine { name: &m.name, role: &m.role, status: st }).collect();
+        let working_now = crew.working() as u32;
         let inbox_now = std::mem::take(&mut leader_inbox);
         let changed_now = std::mem::take(&mut changed_this_round);
         let notes = notes_for_prompt(&d);
@@ -951,6 +1094,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 round,
                 max_rounds: last_round,
                 max_parallel: d.max_parallel,
+                working: working_now,
                 wrap_up,
                 first,
                 notes: &notes,
@@ -989,8 +1133,8 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         });
         let leader_out = match leader_result {
             Ok(r) if !r.timed_out => r,
-            Ok(_) => return finish_with(&h, &d, Some(format!("리더가 {LEADER_MINUTES}분 안에 답하지 않아 멈췄습니다")), None),
-            Err(e) => return finish_with(&h, &d, Some(format!("리더 턴이 실패했습니다: {e}")), None),
+            Ok(_) => stop!(Some(format!("리더가 {LEADER_MINUTES}분 안에 답하지 않아 멈췄습니다")), None),
+            Err(e) => stop!(Some(format!("리더 턴이 실패했습니다: {e}")), None),
         };
         leader_session = leader_out.session_id.clone().or(leader_session);
         let kept = leader_session.clone();
@@ -1000,10 +1144,10 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         }
         // 한도·오류로 끝난 턴은 "JSON 없음"으로 세지 않고 바로 멈춘다. 이어서 하면 리더가 대화 요약을 다시 받는다
         if let Some(l) = leader_out.usage_limit() {
-            return finish_with(&h, &d, None, Some(l));
+            stop!(None, Some(l));
         }
         if leader_out.exit_code != Some(0) {
-            return finish_with(&h, &d, Some(format!("리더의 Claude가 오류로 끝났습니다 ({}). '이어서 하기'로 다시 시도할 수 있습니다", leader_out.error_summary())), None);
+            stop!(Some(format!("리더의 Claude가 오류로 끝났습니다 ({}). '이어서 하기'로 다시 시도할 수 있습니다", leader_out.error_summary())), None);
         }
         let (said, decision) = protocol::parse_leader(&leader_out.report);
         notify(&h, &d, |s| {
@@ -1018,7 +1162,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             leader_inbox.push(format!("{SYSTEM}: 응답 끝에 정해진 JSON 블록이 없어 지시를 읽지 못했습니다. 형식에 맞춰 다시 답하세요."));
             idle_rounds += 1;
             if idle_rounds >= 2 {
-                return finish_with(&h, &d, Some("리더의 지시를 두 번 연속 읽지 못해 멈췄습니다".into()), None);
+                stop!(Some("리더의 지시를 두 번 연속 읽지 못해 멈췄습니다".into()), None);
             }
             continue;
         };
@@ -1054,14 +1198,16 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 s.question = Some(q.clone());
                 s.phase = TeamPhase::WaitingUser;
             });
+            // 답을 기다리는 동안에도 일하는 팀원은 계속 일한다. 끝난 결과는 그때그때 거둔다
             loop {
+                crew.harvest(&h, &d, &mut Inbox { changed: &mut changed_this_round, leader: &mut leader_inbox });
                 if h.cancel.load(Ordering::SeqCst) {
                     break;
                 }
                 if h.user_inbox.lock().map(|v| !v.is_empty()).unwrap_or(false) {
                     break;
                 }
-                h.wake.notified().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h.wake.notified()).await;
             }
             notify(&h, &d, |s| {
                 s.question = None;
@@ -1075,8 +1221,17 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
             notify(&h, &d, |s| s.build = Some(clean_build(b)));
         }
 
-        // 3. 끝났다고 하면 리뷰 담당이 직접 확인한다
-        if decision.finish {
+        // 3. 끝났다고 하면 리뷰 담당이 직접 확인한다 (일하는 팀원이 있으면 그 결과를 본 뒤에 다시 판단하게 한다)
+        let finish_held = decision.finish && !wrap_up && crew.busy();
+        if finish_held {
+            let names: Vec<String> = h.snapshot().members.iter().filter(|m| m.status == MemberStatus::Working).map(|m| m.name.clone()).collect();
+            let n = format!("아직 일하는 팀원이 있어 끝내기를 미뤘습니다: {}. 보고를 받은 뒤 다시 판단하세요", names.join(", "));
+            notify(&h, &d, |s| {
+                s.push(SYSTEM, Some(LEADER), MsgKind::System, n.clone());
+            });
+            leader_inbox.push(format!("{SYSTEM}: {n}"));
+        }
+        if decision.finish && !finish_held {
             // 기본 규칙: 빌드 방법 문서와 빌드 정보가 없으면 끝낼 수 없다
             if let Some(missing) = finish_blockers(&h, &d) {
                 notify(&h, &d, |s| {
@@ -1134,7 +1289,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         if wrap_up {
             return finish_with(&h, &d, Some(format!("{last_round} 라운드를 다 썼고, 리더는 아직 끝나지 않았다고 판단했습니다. 결과를 확인하거나 '이어서 하기'로 더 진행하세요")), None);
         }
-        if decision.assign.is_empty() {
+        if decision.assign.is_empty() && !crew.busy() {
             idle_rounds += 1;
             if idle_rounds >= 2 {
                 return finish_with(&h, &d, Some("리더가 두 라운드 연속 아무 일도 맡기지 않아 멈췄습니다".into()), None);
@@ -1144,10 +1299,19 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
         }
         idle_rounds = 0;
 
-        // 4. 팀원에게 맡긴다 (한 라운드 최대 max_parallel명씩 동시에)
-        let mut jobs = Vec::new();
+        // 4. 팀원에게 맡긴다. 일하는 중인 팀원은 그대로 두고, 동시 실행 수까지 바로 시작한다 (넘치면 자리가 나는 대로)
+        let busy_now: Vec<String> = h.snapshot().members.iter().filter(|m| m.status == MemberStatus::Working).map(|m| m.name.clone()).collect();
         for a in &decision.assign {
-            match make_job(&h, &d, a.member.trim(), a.role.trim(), &a.task, false) {
+            let who = a.member.trim();
+            if busy_now.iter().any(|n| n == who) {
+                let e = format!("{who}은(는) 아직 앞의 일을 하는 중이라 이번 지시는 맡기지 않았습니다. 보고가 오면 다시 맡기세요");
+                notify(&h, &d, |s| {
+                    s.push(SYSTEM, Some(LEADER), MsgKind::System, e.clone());
+                });
+                leader_inbox.push(format!("{SYSTEM}: {e}"));
+                continue;
+            }
+            match make_job(&h, &d, who, a.role.trim(), &a.task, false) {
                 Ok(job) => {
                     notify(&h, &d, |s| {
                         s.push(LEADER, Some(&job.name), MsgKind::Assign, a.task.clone());
@@ -1156,7 +1320,7 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                             m.task = a.task.clone();
                         }
                     });
-                    jobs.push(job);
+                    crew.push(job);
                 }
                 Err(e) => {
                     notify(&h, &d, |s| {
@@ -1166,49 +1330,12 @@ pub async fn drive(h: Arc<TeamHandle>, d: TeamDriver, resume: bool) {
                 }
             }
         }
-        let mut limit: Option<String> = None;
-        let mut pending = jobs.into_iter();
-        loop {
-            let batch: Vec<MemberJob> = pending.by_ref().take(d.max_parallel.max(1) as usize).collect();
-            if batch.is_empty() {
-                break;
-            }
-            let mut set = tokio::task::JoinSet::new();
-            for job in batch {
-                let (hh, dd, ss, ii) = (h.clone(), d.clone(), settings.clone(), image.clone());
-                set.spawn(async move { member_turn(&hh, &dd, job, &ss, &ii).await });
-            }
-            while let Some(res) = set.join_next().await {
-                let Ok(out) = res else { continue };
-                changed_this_round.extend(out.merged.iter().cloned());
-                record_outcome(&h, &d, &out, &mut leader_inbox);
-                limit = limit.or(out.limit.clone());
-            }
-            // 한도에 걸리면 같은 계정의 다른 팀원도 곧 걸리므로 다음 묶음은 띄우지 않는다
-            if h.cancel.load(Ordering::SeqCst) || limit.is_some() {
-                break;
-            }
-        }
-        // 아직 시작하지 못한 일은 "대기"로 돌려놓는다 (이어서 하면 리더가 다시 맡긴다)
-        let not_started: Vec<MemberJob> = pending.collect();
-        if !not_started.is_empty() {
-            notify(&h, &d, |s| {
-                for j in not_started {
-                    if let Some(m) = s.member_mut(&j.name) {
-                        m.status = MemberStatus::Idle;
-                        m.turns = m.turns.saturating_sub(1);
-                        // 꺼내 두었던 받은 메시지를 되돌린다
-                        let mut inbox = j.inbox;
-                        inbox.append(&mut m.inbox);
-                        m.inbox = inbox;
-                    }
-                }
-            });
-        }
-        if let Some(l) = limit {
-            return finish_with(&h, &d, None, Some(l));
-        }
+        crew.fill(&h, &d, &settings, &image);
+        // 한 명이 끝나거나 사람이 말을 걸면 리더 차례로 돌아간다. 나머지 팀원은 그동안 계속 일한다
+        crew.wait_one(&h, &d, &settings, &image, &mut Inbox { changed: &mut changed_this_round, leader: &mut leader_inbox }).await;
     }
+    // 중지했거나 라운드를 다 써서 나왔으면, 일하던 팀원이 하던 턴을 마치고 합칠 때까지 기다린다
+    crew.drain(&h, &d, &mut Inbox { changed: &mut changed_this_round, leader: &mut leader_inbox }).await;
 
     let note = if h.cancel.load(Ordering::SeqCst) {
         Some("사람이 중지했습니다".to_string())
@@ -1460,6 +1587,7 @@ fn make_job(h: &TeamHandle, d: &TeamDriver, name: &str, seat: &str, task: &str, 
             session: m.session.clone(),
             container: m.container.clone(),
             team,
+            round: s.round,
         });
     });
     (d.notify)(&h.snapshot());
@@ -1518,6 +1646,8 @@ fn record_outcome(h: &TeamHandle, d: &TeamDriver, out: &MemberOutcome, leader_in
         }
         let id = s.push(&out.name, Some(LEADER), MsgKind::Report, report.clone());
         if let Some(msg) = s.messages.iter_mut().find(|m| m.id == id) {
+            // 보고는 일을 맡긴 차례에 붙인다 (그사이 리더가 다른 팀원 보고로 차례를 더 돌았을 수 있다)
+            msg.round = out.round;
             msg.files = out.merged.clone();
             msg.actions = out.tools.clone();
             msg.outcome = Some(outcome.to_string());
@@ -1713,6 +1843,69 @@ mod tests {
             notify: Arc::new(|_| {}),
             log: Arc::new(|_| {}),
         }
+    }
+
+    fn outcome(name: &str, round: u32) -> MemberOutcome {
+        MemberOutcome {
+            name: name.into(),
+            round,
+            body: format!("{name} 끝"),
+            actions: Default::default(),
+            merged: vec![format!("{name}.txt")],
+            conflicts: vec![],
+            tools: vec![],
+            session: None,
+            error: None,
+            limit: None,
+            partial: false,
+            lock_overwritten: vec![],
+            auto_merged: vec![],
+            usage: Default::default(),
+        }
+    }
+
+    /// 먼저 끝난 팀원은 늦은 팀원을 기다리지 않고 리더에게 간다. 늦은 팀원은 그동안 계속 일한다.
+    #[tokio::test]
+    async fn crew_hands_back_the_first_finisher_while_others_keep_working() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, proj) = (tmp.path().join("data"), tmp.path().join("proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let d = test_driver(&data, &proj);
+        let h = Arc::new(TeamHandle::new());
+        h.update(|s| s.round = 5);
+        let (settings, image) = (ProjectSettings::default(), String::new());
+        let mut crew = Crew::new(3);
+        crew.running.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            outcome("빠른 담당", 3)
+        });
+        crew.running.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            outcome("느린 담당", 3)
+        });
+        let (mut changed, mut leader) = (vec![], vec![]);
+
+        let t = std::time::Instant::now();
+        crew.wait_one(&h, &d, &settings, &image, &mut Inbox { changed: &mut changed, leader: &mut leader }).await;
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "느린 팀원을 기다리면 안 된다: {:?}", t.elapsed());
+        assert_eq!(crew.running.len(), 1, "느린 팀원은 계속 일한다");
+        assert!(crew.busy());
+        assert_eq!(changed, ["빠른 담당.txt"]);
+        assert!(leader.iter().any(|m| m.contains("빠른 담당 보고")), "{leader:?}");
+        let report = h.snapshot().messages.into_iter().find(|m| m.kind == MsgKind::Report).unwrap();
+        assert_eq!((report.from.as_str(), report.round), ("빠른 담당", 3), "보고는 일을 맡긴 차례에 붙는다");
+
+        // 사람이 말을 걸면 일하는 팀원이 있어도 리더 차례로 돌아간다
+        let hh = h.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            hh.user_inbox.lock().unwrap().push("이것도 해 줘".into());
+            hh.wake.notify_waiters();
+        });
+        let t = std::time::Instant::now();
+        crew.wait_one(&h, &d, &settings, &image, &mut Inbox { changed: &mut changed, leader: &mut leader }).await;
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(crew.running.len(), 1);
     }
 
     /// 이 PC에서 실제로 명령을 돌린다 (가짜가 아니라 진짜 프로세스): 성공, 결과물 확인, 실패와 출력 끝부분.

@@ -82,10 +82,8 @@ pub fn check(ctx: &Context) -> Vec<Issue> {
     }
 
     let mut warn = |field: &str, message: String| out.push(Issue { level: Level::Warn, field: field.into(), message });
-    // environment.image는 화면에서 뺀 칸이라 확인할 방법이 없다 (예전 감지 결과에 남아 있을 수 있음)
-    for field in p.meta.unconfirmed.iter().filter(|f| *f != "environment.image") {
-        warn(field, format!("자동으로 채운 값을 아직 확인하지 않았습니다: {}", label(field)));
-    }
+    // 자동으로 채운 값(meta.unconfirmed)은 확인해 달라고 하지 않는다: 폴더 이름과 접속 기록뿐이라
+    // 틀려도 실행에 지장이 없다. 예전 파일에 남은 표시는 무시한다
     if !p.policy.protected.iter().any(|x| x == ALWAYS_PROTECTED) {
         warn("policy.protected", format!("{ALWAYS_PROTECTED}가 보호 경로에 없습니다. 저장하면 자동으로 추가됩니다"));
     }
@@ -207,12 +205,10 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_warns_only() {
+    fn auto_filled_values_ask_for_nothing() {
         let mut p = ready();
-        p.meta.unconfirmed = vec!["environment.network".into()];
-        let issues = run(&p, true, true);
-        assert!(blocks(&issues).is_empty());
-        assert!(issues.iter().any(|i| i.field == "environment.network" && i.level == Level::Warn));
+        p.meta.unconfirmed = vec!["project.name".into(), "environment.network".into(), "environment.image".into()];
+        assert!(run(&p, true, true).is_empty(), "자동으로 채운 값은 확인을 요청하지 않는다");
     }
 
     #[test]

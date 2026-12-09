@@ -3,7 +3,7 @@
 //! 정해진 규칙(어떤 파일이 있으면 어떤 언어)으로 네트워크 허용 목록만 채우고,
 //! 실행 환경 설계도(.orchestration/environment/Dockerfile)의 FROM에 쓸 기반 이미지를 안내한다.
 //! 빌드·테스트 명령은 묻지 않는다 (기획서 20.5: 완료는 계획의 완료 조건과 리뷰 에이전트가 판단).
-//! 채운 항목은 모두 `meta.unconfirmed`에 넣어 사용자가 확인하게 한다.
+//! 채운 값(폴더 이름, 접속할 곳의 기록)은 확인해 달라고 하지 않는다: 틀려도 팀이 일하는 데 지장이 없다.
 
 use std::fs;
 use std::path::Path;
@@ -60,7 +60,6 @@ pub fn base_image(project_dir: &Path) -> &'static str {
 pub fn detect(project_dir: &Path) -> Detection {
     let mut s = ProjectSettings::default();
     let mut notes = Vec::new();
-    let mut unconfirmed = vec!["project.name".to_string()];
 
     s.project.name = project_dir
         .file_name()
@@ -74,7 +73,6 @@ pub fn detect(project_dir: &Path) -> Detection {
         Some((label, image, network)) => {
             // 컨테이너 이미지는 Dockerfile로만 정한다 (environment.image 칸은 쓰지 않음)
             s.environment = Environment { network: network.iter().map(|h| h.to_string()).collect(), ..Environment::default() };
-            unconfirmed.push("environment.network".into());
             notes.push(format!(
                 "{label} 프로젝트로 보입니다. 실행 환경 설계도(.orchestration/environment/Dockerfile)가 없으면 팀을 처음 시작할 때 {image} 기반으로 만들어 드립니다"
             ));
@@ -90,7 +88,6 @@ pub fn detect(project_dir: &Path) -> Detection {
         }
     };
 
-    s.meta.unconfirmed = unconfirmed;
     s.normalize();
     Detection { settings: s, notes, stack, empty }
 }

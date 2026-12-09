@@ -182,6 +182,13 @@ impl ProjectSettings {
         for m in [&mut self.team.model, &mut self.team.leader_model, &mut self.team.worker_model, &mut self.team.reviewer_model, &mut self.team.effort] {
             *m = m.trim().to_string();
         }
+        // 설정 화면에서 숫자만 적으면 GiB로 본다. 단위 없는 값은 바이트로 읽혀(16 → 16바이트) 다음 실행이 막혔다
+        let mem = self.environment.memory.trim();
+        self.environment.memory = if !mem.is_empty() && mem.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            format!("{mem}GiB")
+        } else {
+            mem.to_string()
+        };
         // 역할 목록을 없앴으므로 예전 "확인 안 함" 표시도 지운다
         self.meta.unconfirmed.retain(|f| f != "roles");
         self.meta.unconfirmed.sort();
@@ -313,6 +320,19 @@ provider = "claude"
         s.policy.protected = vec![" src/** ".into(), "".into()];
         s.normalize();
         assert_eq!(s.policy.protected, vec![ALWAYS_PROTECTED.to_string(), "src/**".to_string()]);
+    }
+
+    #[test]
+    fn normalize_reads_bare_memory_number_as_gib() {
+        let mut s = ProjectSettings::default();
+        for (input, want) in [("16", "16GiB"), (" 1.5 ", "1.5GiB"), ("512MiB", "512MiB"), (" 8GiB ", "8GiB"), ("", "")] {
+            s.environment.memory = input.into();
+            s.normalize();
+            assert_eq!(s.environment.memory, want, "입력 {input:?}");
+        }
+        s.environment.memory = "16".into();
+        s.normalize();
+        assert_eq!(parse_memory(&s.environment.memory), Some(16 * 1024 * 1024 * 1024));
     }
 
     #[test]

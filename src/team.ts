@@ -14,6 +14,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errorText, type ChatMessage, type HistoryItem, type Member, type PendingSetup, type RunEvent, type TeamSeats, type TeamState, type Usage, SEATS } from "./api";
 import { $, busy, el } from "./dom";
 import { drawFlow } from "./flow";
+import { revealPanel } from "./maximize";
 import { current, state } from "./state";
 import { ask, isRemote, notify, on } from "./transport";
 import { openWizard } from "./wizard";
@@ -59,6 +60,8 @@ function showPane(pane: Pane) {
   board.dataset.pane = pane;
   drawPaneTabs();
   if (pane === "chat") box.scrollTop = chatTop ?? box.scrollHeight;
+  // 가려져 있는 동안에는 칸 너비를 잴 수 없었다. 보이게 됐으니 다시 그린다
+  if (pane === "flow") redrawFlow();
 }
 
 function drawPaneTabs() {
@@ -338,7 +341,7 @@ async function renderContext(path: string) {
   try {
     const [kb, app] = await Promise.all([api.kbList(path), api.appSettingsGet()]);
     const t = state.project?.settings.team;
-    $("team-context").textContent = `팀: ${seatsText(t)} · 지식 문서 ${kb.docs.length}개 · 최대 ${app.run.max_rounds}라운드 · 동시 ${app.run.max_parallel}명`;
+    $("team-context").textContent = `팀: ${seatsText(t)} · 지식 문서 ${kb.docs.length}개 · 최대 ${app.run.max_rounds * app.run.max_parallel}라운드 · 동시 ${app.run.max_parallel}명`;
   } catch {
     $("team-context").textContent = "";
   }
@@ -366,7 +369,7 @@ function draw() {
     $("team-goal-text").textContent = t.goal;
     drawTimeline();
     drawSide();
-    drawFlow($("team-flow"), t, { colorKey, roleOf, onPick: jumpTo });
+    redrawFlow();
     // 팀이 멈춘 뒤에는 같은 입력창이 "이어서 하기"가 된다 (적은 말은 리더에게 함께 전한다)
     const say = $<HTMLTextAreaElement>("team-say");
     say.disabled = !live && !done;
@@ -401,6 +404,12 @@ function draw() {
     window.clearInterval(ticker);
     ticker = undefined;
   }
+}
+
+/** 작업 흐름 그림을 지금 칸 너비에 맞춰 그린다 */
+function redrawFlow() {
+  const t = shown();
+  if (t && t.phase !== "idle") drawFlow($("team-flow"), t, { colorKey, roleOf, onPick: jumpTo });
 }
 
 function drawTimeline() {
@@ -500,6 +509,8 @@ function setMsgText(node: HTMLElement, text: string) {
 function jumpTo(msgId: number) {
   const row = document.querySelector<HTMLElement>(`#team-timeline [data-msg-id="${msgId}"]`);
   if (!row) return;
+  // 작업 흐름을 크게 보다가 칸을 누르면, 대화가 보이게 원래 크기로 돌아간다
+  revealPanel("team-chat");
   showPane("chat");
   row.scrollIntoView({ behavior: "smooth", block: "center" });
   row.classList.remove("flash");
@@ -1144,6 +1155,11 @@ export function initTeam() {
       if (ok) await withState(api.teamStop(path));
     }),
   );
+
+  // 칸을 크게 보거나 너비를 바꾸면 작업 흐름 그림도 새 너비에 맞춘다
+  document.addEventListener("panel-resized", () => {
+    if (current === "run") redrawFlow();
+  });
 
   on<{ project: string; state: TeamState }>("team-state", (p) => {
     if (p.project.toLowerCase() !== projectPath()?.toLowerCase()) return;

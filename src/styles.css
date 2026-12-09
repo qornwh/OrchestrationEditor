@@ -684,11 +684,20 @@ details.devtools .panel { margin-top: 12px; }
 .c-8 { --c: var(--c8); } .c-u { --c: var(--cu); } .c-s { --c: var(--cs); }
 
 /* 대화 · 작업 흐름 · 팀원 세 칸은 같은 높이(--board-h)를 써서 위아래 끝이 맞는다 */
-.team-board { --board-h: max(520px, calc(100vh - 176px)); display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
+/* 칸 사이의 손잡이가 사이 간격(20px)을 맡는다. 너비는 resize.ts가 --side-w, --chat-w로 바꾼다 */
+.team-board { --board-h: max(520px, calc(100vh - 176px)); display: grid; grid-template-columns: minmax(0, 1fr) 20px var(--side-w, 320px); gap: 20px 0; align-items: start; }
+.col-resizer { align-self: stretch; cursor: col-resize; position: relative; touch-action: none; border-radius: 4px; outline-offset: -2px; }
+.col-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; border-radius: 1px; background: transparent; transition: background 0.12s; }
+.col-resizer:hover::after, .col-resizer:focus-visible::after, .col-resizer.dragging::after { background: var(--accent); }
+body.col-resizing { cursor: col-resize; user-select: none; }
+body.col-resizing iframe { pointer-events: none; }
+#resize-chat { display: none; }
 @media (max-width: 1100px) {
-  .team-board { grid-template-columns: 1fr; }
+  .team-board { grid-template-columns: 1fr; gap: 20px; }
+  #resize-side { display: none; }
   /* 한 단으로 쌓일 때 팀원 칸은 따라다니지 않고 제 길이대로 놓인다 */
-  .team-board .team-side { position: static; max-height: none; overflow: visible; }
+  /* (static이 아니라 relative: 오른쪽 위의 크게 보기 버튼이 이 칸을 기준으로 놓인다) */
+  .team-board .team-side { position: relative; max-height: none; overflow: visible; }
 }
 .team-chat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: var(--board-h); }
 .chat-head { padding: 14px 20px; border-bottom: 1px solid var(--line); display: grid; gap: 2px; }
@@ -751,7 +760,8 @@ details.fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; 
 .team-main { display: grid; gap: 20px; align-content: start; min-width: 0; }
 /* 아주 넓은 창에서는 대화와 흐름 그림을 나란히 놓는다 */
 @media (min-width: 1600px) {
-  .team-main { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; }
+  .team-main { grid-template-columns: minmax(0, var(--chat-w, 55%)) 20px minmax(0, 1fr); gap: 20px 0; align-items: start; }
+  #resize-chat { display: block; height: var(--board-h); }
   /* 나란히 놓일 때 흐름 그림도 대화 칸과 같은 높이를 채우고, 그림은 그 안에서 스크롤 */
   .team-flow { height: var(--board-h); grid-template-rows: auto minmax(0, 1fr); }
   .team-flow .flow-wrap, .team-flow .flow-scroll { height: 100%; min-height: 0; max-height: none; }
@@ -940,6 +950,8 @@ label.check input, .mode-card input { flex: none; width: 16px; height: 16px; mar
 /* 앱 설정: 패널을 두 단으로 */
 .app-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 16px; align-items: start; }
 .app-col { display: grid; gap: 16px; min-width: 0; align-content: start; }
+.status-tools { display: flex; gap: 14px; font-size: 12px; }
+body.remote .status-tools { display: none; }
 .panel-head > .mono { overflow-wrap: anywhere; min-width: 0; }
 
 /* 작업 컨테이너 표: 좁아지면 표 안에서 가로 스크롤 (글자가 세로로 꺾이지 않게) */
@@ -993,6 +1005,7 @@ label.check input, .mode-card input { flex: none; width: 16px; height: 16px; mar
   .fstat { white-space: nowrap; flex: none; }
   .panel-title { flex-wrap: wrap; gap: 4px 12px; }
   .team-board .team-main, .team-board .team-side { display: contents; }
+  .team-board .col-resizer { display: none !important; }
   /* 상태 한 줄 + 중지 */
   .side-status { order: 0; padding: 8px 12px; }
   .status-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; }
@@ -1136,3 +1149,54 @@ label.check input, .mode-card input { flex: none; width: 16px; height: 16px; mar
 .day.today .day-fill { background: var(--accent); opacity: 1; }
 .day-label { font-size: 11.5px; color: var(--muted); }
 .day.today .day-label { color: var(--fg); font-weight: 600; }
+
+/* ---- 칸 크게 보기 (maximize.ts) ----
+   실행 탭의 결과 · 대화 · 작업 흐름 · 팀원 · 지난 실행 칸 오른쪽 위에 버튼이 붙는다.
+   누르면 그 칸이 창을 가득 채우고(.maxed), 같은 버튼이나 Esc로 돌아온다 */
+.maxable:not(.team-side) { position: relative; }
+.max-btn {
+  --max-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9'/%3E%3C/svg%3E");
+  position: absolute; top: 10px; right: 10px; z-index: 2;
+  width: 26px; height: 26px; padding: 0;
+  display: grid; place-items: center;
+  border-color: transparent; background: none; color: var(--muted);
+}
+.max-btn::before { content: ""; width: 14px; height: 14px; background: currentColor; -webkit-mask: var(--max-icon) center / contain no-repeat; mask: var(--max-icon) center / contain no-repeat; }
+.max-btn:hover:not(:disabled), .max-btn:focus-visible { color: var(--fg); background: var(--chip); border-color: var(--line); }
+
+/* 버튼이 머리줄의 글자나 버튼을 덮지 않게 오른쪽을 비워 둔다 */
+@media (min-width: 761px) {
+  #team-review > .review-row, #team-review > .panel-title, #team-history > .panel-title { padding-right: 28px; }
+  .team-flow > .panel-title { padding-right: 32px; }
+  .team-chat > .chat-head { padding-right: 52px; }
+  .team-side > .side-status { padding-right: 46px; }
+}
+
+.maxable.maxed {
+  position: fixed !important; inset: 0; z-index: 8;
+  margin: 0 !important; height: auto !important; max-height: none !important;
+  border-radius: 0; overflow: auto; overscroll-behavior: contain;
+}
+/* 크게 본 칸이 스크롤돼도 돌아가는 버튼은 제자리에 있다 (스크롤 막대를 피해 조금 안쪽) */
+.maxed > .max-btn {
+  --max-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13.5 6.5h-4v-4M2.5 9.5h4v4M9.5 6.5l4-4M6.5 9.5l-4 4'/%3E%3C/svg%3E");
+  position: fixed; right: 22px;
+  color: var(--fg); background: var(--surface); border-color: var(--line);
+}
+#team-review.maxed > .review-row, #team-review.maxed > .panel-title, #team-history.maxed > .panel-title { padding-right: 40px; }
+/* 내용이 창보다 짧을 때 줄이 늘어나지 않게 위로 붙인다 */
+.panel.maxed { align-content: start; }
+#team-review.maxed .file-list.scroll { max-height: none; }
+/* 작업 흐름: 그림이 남은 높이를 다 쓰고 그 안에서 스크롤 */
+.team-flow.maxed { grid-template-rows: auto minmax(0, 1fr); }
+.team-flow.maxed > .panel-title { padding-right: 44px; }
+.team-flow.maxed .flow-wrap, .team-flow.maxed .flow-scroll { height: 100%; min-height: 0; max-height: none; }
+/* 팀원: 카드를 여러 줄로 늘어놓고, 실시간 기록은 길게 */
+.team-side.maxed { background: var(--bg); padding: 20px 24px; }
+.team-side.maxed .members { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); align-items: start; }
+.team-side.maxed .agent-log .run-log { max-height: max(340px, calc(100vh - 320px)); }
+
+/* 폰 배치에서는 칸이 이미 화면을 가득 쓴다 */
+@media (max-width: 760px) {
+  .max-btn { display: none; }
+}

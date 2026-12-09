@@ -15,6 +15,8 @@ import { onShow, show, state, type ViewName } from "./state";
 import { initRemote, renderRemote } from "./remote";
 import { isRemote, remoteLogin } from "./transport";
 import { initWizard, openWizard } from "./wizard";
+import { initResize } from "./resize";
+import { initMaximize } from "./maximize";
 
 function initNav() {
   document.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((b) =>
@@ -55,6 +57,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   initEnvironment();
   initKnowledge();
   initTeam();
+  initResize();
+  initMaximize();
   initAppSettings();
   initHome();
   initHelp();

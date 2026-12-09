@@ -59,6 +59,11 @@ const SHORT_STATUS: Record<string, string> = { ok: "마침", partial: "중간 �
 
 const STATUS_MARK: Record<string, string> = { ok: "✓", partial: "◐", failed: "✕", limit: "⏸", working: "…", pass: "✓", fail: "✕" };
 
+/** 칸 이름으로 쓸 글자 수. 넉넉히 두고, 그릴 때 칸 너비에 맞춰 줄인다 (fitLabels) */
+const LABEL_CHARS = 60;
+/** 칸 너비를 잴 수 없을 때(화면에 안 보일 때) 쓰는 글자 수 */
+const LABEL_CHARS_UNSEEN = 12;
+
 function cut(s: string, n: number) {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
@@ -85,6 +90,12 @@ function build(team: TeamState, opt: FlowOptions): { nodes: FlowNode[]; edges: F
   const edges: FlowEdge[] = [];
   const leaderKey = (r: number) => `L${r}`;
   const nextLeader = (r: number) => rounds.find((x) => x > r);
+  // 보고를 읽은 리더 차례: 보고 뒤에 처음 나온 리더의 말이 속한 라운드.
+  // 팀원이 끝날 때마다 리더 차례가 오므로, 보고는 맡긴 라운드 바로 다음이 아니라 몇 차례 뒤에 닿을 수 있다
+  const leaderAfter = (id: number) => {
+    const m = msgs.find((x) => x.id > id && x.from === LEADER && (x.kind === "say" || x.kind === "assign" || x.kind === "question"));
+    return m && rounds.includes(m.round) ? m.round : undefined;
+  };
 
   for (const r of rounds) {
     const inRound = msgs.filter((m) => m.round === r);
@@ -124,7 +135,7 @@ function build(team: TeamState, opt: FlowOptions): { nodes: FlowNode[]; edges: F
         ? verdict.text.includes("못") ? "fail" : "pass"
         : report
           ? report.outcome ?? "ok"
-          : member?.status === "working" && r === team.round
+          : member?.status === "working" && !msgs.some((m) => m.from === LEADER && m.kind === "assign" && m.to === who && m.id > a.id)
             ? "working"
             : "failed";
       const key = `T${r}:${who}`;
@@ -133,7 +144,7 @@ function build(team: TeamState, opt: FlowOptions): { nodes: FlowNode[]; edges: F
         lane: laneOf(who),
         row: rowOf.get(r)! + 1,
         who,
-        label: verdict ? "최종 확인" : cut(a.text, 12),
+        label: verdict ? "최종 확인" : cut(a.text, LABEL_CHARS),
         sub: SHORT_STATUS[status] ?? status,
         status,
         tip: {
@@ -149,7 +160,7 @@ function build(team: TeamState, opt: FlowOptions): { nodes: FlowNode[]; edges: F
         msgId: a.id,
       });
       edges.push({ from: leaderKey(r), to: key, kind: "assign", color: opt.colorKey(LEADER) });
-      const next = nextLeader(r);
+      const next = report ? leaderAfter(report.id) : status === "working" ? undefined : nextLeader(r);
       if (next !== undefined) edges.push({ from: key, to: leaderKey(next), kind: "report", color: opt.colorKey(who) });
     }
 
@@ -162,7 +173,7 @@ function build(team: TeamState, opt: FlowOptions): { nodes: FlowNode[]; edges: F
         lane: laneOf(USER),
         row: rowOf.get(r)! + 1,
         who: USER,
-        label: users.length > 1 ? `${users.length}번 말함` : cut(users[0].text, 12),
+        label: users.length > 1 ? `${users.length}번 말함` : cut(users[0].text, LABEL_CHARS),
         sub: "사람이 한 말",
         status: "ok",
         tip: { title: `나 · 라운드 ${r}`, lines: users.map((u) => ["한 말", u.text] as [string, string]), files: [] },
@@ -194,8 +205,12 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
 }
 
 const GUTTER = 44;
+/** 레인 너비: 자리가 좁으면 LANE_W로 두고 가로로 스크롤하고, 남으면 MAX_LANE_W까지 넓힌다 */
 const LANE_W = 136;
+const MAX_LANE_W = 320;
 const NODE_W = 120;
+/** 세로 스크롤 막대가 생겨도 레인 너비가 바뀌지 않게 비워 두는 자리 */
+const SCROLLBAR = 18;
 const NODE_H = 38;
 const ROW_H = 62;
 const HEAD_H = 34;
@@ -217,9 +232,14 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
     return;
   }
 
-  const width = GUTTER + lanes.length * LANE_W;
+  // 자리가 남으면 레인을 넓혀 칸의 글자를 더 보여 준다 (칸을 크게 볼 때 특히)
+  const cs = getComputedStyle(box);
+  const room = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - SCROLLBAR - GUTTER;
+  const laneW = Math.floor(Math.max(LANE_W, Math.min(MAX_LANE_W, room / lanes.length)));
+  const nodeW = laneW - (LANE_W - NODE_W);
+  const width = GUTTER + lanes.length * laneW;
   const height = HEAD_H + rounds.length * 2 * ROW_H;
-  const pos = new Map(nodes.map((n) => [n.key, { x: GUTTER + n.lane * LANE_W + (LANE_W - NODE_W) / 2, y: HEAD_H + n.row * ROW_H + (ROW_H - NODE_H) / 2 }]));
+  const pos = new Map(nodes.map((n) => [n.key, { x: GUTTER + n.lane * laneW + (laneW - nodeW) / 2, y: HEAD_H + n.row * ROW_H + (ROW_H - NODE_H) / 2 }]));
 
   const root = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, class: "flow-svg", role: "img", "aria-label": "작업 흐름: 라운드별로 리더의 결정과 팀원이 한 일" });
   root.append(
@@ -232,11 +252,11 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
 
   // 레인 머리글과 세로 안내선
   lanes.forEach((name, i) => {
-    const x = GUTTER + i * LANE_W;
+    const x = GUTTER + i * laneW;
     const g = svg("g", { class: `c-${opt.colorKey(name)}` });
-    if (i % 2 === 1) g.append(svg("rect", { x, y: 0, width: LANE_W, height, class: "flow-lane" }));
+    if (i % 2 === 1) g.append(svg("rect", { x, y: 0, width: laneW, height, class: "flow-lane" }));
     g.append(svg("circle", { cx: x + 14, cy: HEAD_H / 2, r: 5, class: "flow-dot" }));
-    const t = svg("text", { x: x + 24, y: HEAD_H / 2 + 4, class: "flow-lane-name" }, cut(name === LEADER ? "리더 · 고정" : name, 9));
+    const t = svg("text", { x: x + 24, y: HEAD_H / 2 + 4, class: "flow-lane-name" }, cut(name === LEADER ? "리더 · 고정" : name, laneW >= 200 ? 18 : 9));
     g.append(t, svg("title", {}, `${name} · ${opt.roleOf(name)}`));
     root.append(g);
   });
@@ -251,9 +271,9 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
     const a = pos.get(e.from);
     const b = pos.get(e.to);
     if (!a || !b) continue;
-    const x1 = a.x + NODE_W / 2;
+    const x1 = a.x + nodeW / 2;
     const y1 = a.y + NODE_H;
-    const x2 = b.x + NODE_W / 2;
+    const x2 = b.x + nodeW / 2;
     const y2 = b.y - 2;
     const bend = Math.max(18, (y2 - y1) / 2);
     root.append(svg("path", { d: `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`, class: `flow-edge e-${e.kind} c-${e.color}`, "marker-end": "url(#flow-arrow)" }));
@@ -266,14 +286,14 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
     const p = pos.get(n.key)!;
     const g = svg("g", { class: `flow-node c-${opt.colorKey(n.who)} s-${n.status}`, tabindex: 0, role: "button", "aria-label": `${n.tip.title}: ${n.label}` });
     g.append(
-      svg("rect", { x: p.x, y: p.y, width: NODE_W, height: NODE_H, rx: 7, class: "flow-box" }),
+      svg("rect", { x: p.x, y: p.y, width: nodeW, height: NODE_H, rx: 7, class: "flow-box" }),
       svg("rect", { x: p.x, y: p.y, width: 4, height: NODE_H, rx: 2, class: "flow-bar" }),
       // 글자 수로 자른 이름도 한글은 칸보다 길 수 있다 → 아래 fitLabels에서 칸 너비에 맞춰 다시 줄인다
-      svg("text", { x: p.x + 11, y: p.y + 16, class: "flow-label", "data-max": NODE_W - (STATUS_MARK[n.status] ? 30 : 16) }, n.label),
-      svg("text", { x: p.x + 11, y: p.y + 30, class: "flow-sub", "data-max": NODE_W - 16 }, n.sub),
+      svg("text", { x: p.x + 11, y: p.y + 16, class: "flow-label", "data-max": nodeW - (STATUS_MARK[n.status] ? 30 : 16) }, n.label),
+      svg("text", { x: p.x + 11, y: p.y + 30, class: "flow-sub", "data-max": nodeW - 16 }, n.sub),
     );
     const mark = STATUS_MARK[n.status];
-    if (mark) g.append(svg("text", { x: p.x + NODE_W - 8, y: p.y + 16, class: "flow-mark", "text-anchor": "end" }, mark));
+    if (mark) g.append(svg("text", { x: p.x + nodeW - 8, y: p.y + 16, class: "flow-mark", "text-anchor": "end" }, mark));
     const show = () => {
       tip.replaceChildren(
         el("strong", {}, n.tip.title),
@@ -284,7 +304,7 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
       tip.hidden = false;
       // 칸 오른쪽(자리가 없으면 왼쪽)에 띄운다. 좌표는 스크롤 영역 기준
       const sc = box.querySelector<HTMLElement>(".flow-scroll")!;
-      const right = p.x + NODE_W + 10;
+      const right = p.x + nodeW + 10;
       const left = right + 300 > Math.max(sc.clientWidth + sc.scrollLeft, width) ? Math.max(4, p.x - 310) : right;
       tip.style.left = `${left - sc.scrollLeft}px`;
       tip.style.top = `${Math.min(Math.max(4, p.y - sc.scrollTop), Math.max(4, sc.clientHeight - 60))}px`;
@@ -317,14 +337,31 @@ export function drawFlow(box: HTMLElement, team: TeamState, opt: FlowOptions) {
 }
 
 /** 칸 안의 글자가 칸 밖으로 나가 옆 칸과 겹치지 않게, 실제 그려진 폭을 재서 "…"로 줄인다.
- *  화면에 보이지 않을 때(폭 0)는 건드리지 않는다. */
+ *  화면에 보이지 않을 때(폭 0)는 잴 수 없어 글자 수로만 줄인다. */
 function fitLabels(root: SVGSVGElement) {
   for (const t of root.querySelectorAll<SVGTextElement>("text[data-max]")) {
     const max = Number(t.dataset.max);
     const full = t.textContent ?? "";
-    if (!max || t.getComputedTextLength() <= max) continue;
-    let n = full.length;
-    while (n > 1 && t.getComputedTextLength() > max) t.textContent = full.slice(0, --n).trimEnd() + "…";
+    const len = t.getComputedTextLength();
+    const set = (k: number) => (t.textContent = full.slice(0, k).trimEnd() + "…");
+    if (len === 0) {
+      // 잴 수 없으면 글자 수로만 줄여 둔다. 보이게 되면 다시 그린다
+      if (full.length > LABEL_CHARS_UNSEEN) set(LABEL_CHARS_UNSEEN);
+      continue;
+    }
+    if (!max || len <= max) continue;
+    // 평균 글자 폭으로 어림한 뒤, 한 글자씩 맞춘다
+    let n = Math.max(1, Math.min(full.length - 1, Math.floor((full.length * max) / len)));
+    set(n);
+    while (n > 1 && t.getComputedTextLength() > max) set(--n);
+    while (n < full.length - 1) {
+      set(n + 1);
+      if (t.getComputedTextLength() > max) {
+        set(n);
+        break;
+      }
+      n++;
+    }
     // 줄인 이름의 전체 글자는 마우스를 올리면 보이게 한다
     if (!t.querySelector("title")) t.append(svg("title", {}, full));
   }

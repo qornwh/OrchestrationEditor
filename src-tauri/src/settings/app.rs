@@ -47,6 +47,9 @@ pub struct AppSettings {
     /// 실행 환경 스냅샷(.tar)을 둘 폴더. 비어 있으면 앱 데이터 폴더의 `snapshots`.
     /// 프로젝트마다 1GB가 넘을 수 있어 C 드라이브가 아닌 곳에 두고 싶을 때 바꾼다.
     pub snapshot_dir: String,
+    /// Docker 엔진 주소. 비어 있으면 `DOCKER_HOST`와 OS별 기본 자리에서 자동으로 찾는다.
+    /// Docker Desktop이 아닌 엔진을 쓸 때만 적는다 (소켓 경로, pipe 이름, `tcp://` 주소).
+    pub docker_host: String,
 }
 
 const MAX_RECENT: usize = 12;
@@ -80,6 +83,9 @@ impl AppSettings {
         let snap = self.snapshot_dir.trim();
         if !snap.is_empty() && !Path::new(snap).is_absolute() {
             return Err(SettingsError::Invalid("스냅샷 폴더는 D:\\vm 처럼 드라이브부터 적은 전체 경로여야 합니다".into()));
+        }
+        if !self.docker_host.trim().is_empty() {
+            crate::docker::endpoint::normalize_host(&self.docker_host).map_err(SettingsError::Invalid)?;
         }
         Ok(())
     }
@@ -147,14 +153,26 @@ mod tests {
 
     #[test]
     fn snapshot_dir_defaults_and_must_be_absolute() {
-        let data = Path::new("C:/data");
+        // 절대 경로의 모양이 OS마다 다르다
+        let (data, vm) = if cfg!(windows) { ("C:/data", "D:/vm") } else { ("/data", "/mnt/vm") };
+        let data = Path::new(data);
         let mut s = AppSettings::default();
         assert_eq!(s.snapshot_dir_in(data), data.join("snapshots"));
-        s.snapshot_dir = "D:/vm".into();
-        assert_eq!(s.snapshot_dir_in(data), PathBuf::from("D:/vm"));
+        s.snapshot_dir = vm.into();
+        assert_eq!(s.snapshot_dir_in(data), PathBuf::from(vm));
         assert!(s.validate().is_ok());
         s.snapshot_dir = "vm".into();
         assert!(s.validate().is_err(), "상대 경로는 막아야 함");
+    }
+
+    #[test]
+    fn docker_host_is_optional_and_checked() {
+        let mut s = AppSettings::default();
+        assert!(s.docker_host.is_empty() && s.validate().is_ok());
+        s.docker_host = "tcp://127.0.0.1:2375".into();
+        assert!(s.validate().is_ok());
+        s.docker_host = "docker".into();
+        assert!(s.validate().is_err());
     }
 
     #[test]

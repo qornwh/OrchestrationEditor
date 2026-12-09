@@ -25,10 +25,19 @@ use super::stats::{self, TaskStats};
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineStatus {
     pub reachable: bool,
+    /// 연결을 시도한 주소 (예: unix:///Users/me/.docker/run/docker.sock)
+    pub endpoint: String,
     pub version: Option<String>,
     pub api_version: Option<String>,
     pub os: Option<String>,
     pub error: Option<String>,
+}
+
+impl EngineStatus {
+    /// 엔진에 붙지 못했을 때의 상태 (소켓이 아직 없는 경우 등)
+    pub fn unreachable(endpoint: String, error: String) -> Self {
+        Self { reachable: false, endpoint, version: None, api_version: None, os: None, error: Some(error) }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,14 +98,23 @@ pub struct ExecResult {
 pub struct DockerManager {
     docker: Docker,
     policy: ImagePolicy,
+    /// 연결한 주소 (화면에 보여 주는 용도)
+    endpoint: String,
 }
 
 impl DockerManager {
-    /// `DOCKER_HOST`가 있으면 따르고, 없으면 Windows 기본 named pipe에 연결한다.
+    /// `DOCKER_HOST`가 있으면 따르고, 없으면 이 OS의 기본 자리(Windows는 named pipe, macOS·Linux는 소켓)에 연결한다.
     /// 실제 통신은 첫 호출 때 일어난다.
     pub fn connect(policy: ImagePolicy) -> DockerResult<Self> {
-        let docker = Docker::connect_with_defaults().map_err(|e| DockerError::Connect(e.to_string()))?;
-        Ok(Self { docker, policy })
+        Self::connect_to(policy, "")
+    }
+
+    /// 앱 설정의 Docker 주소(`host`)가 있으면 거기에, 비어 있으면 `connect`와 같은 자리에 연결한다.
+    /// macOS·Linux에서는 소켓 파일이 아직 없으면(엔진이 꺼져 있으면) 여기서 실패한다. Windows의 pipe는 첫 호출 때 실패한다.
+    pub fn connect_to(policy: ImagePolicy, host: &str) -> DockerResult<Self> {
+        let endpoint = super::endpoint::resolve(host).map_err(DockerError::Connect)?;
+        let docker = super::endpoint::connect(&endpoint).map_err(|e| DockerError::Connect(e.to_string()))?;
+        Ok(Self { docker, policy, endpoint })
     }
 
     pub(crate) fn docker(&self) -> &Docker {
@@ -107,6 +125,7 @@ impl DockerManager {
         if let Err(e) = self.docker.ping().await {
             return EngineStatus {
                 reachable: false,
+                endpoint: self.endpoint.clone(),
                 version: None,
                 api_version: None,
                 os: None,
@@ -116,6 +135,7 @@ impl DockerManager {
         match self.docker.version().await {
             Ok(v) => EngineStatus {
                 reachable: true,
+                endpoint: self.endpoint.clone(),
                 version: v.version,
                 api_version: v.api_version,
                 os: v.os,
@@ -123,6 +143,7 @@ impl DockerManager {
             },
             Err(e) => EngineStatus {
                 reachable: true,
+                endpoint: self.endpoint.clone(),
                 version: None,
                 api_version: None,
                 os: None,

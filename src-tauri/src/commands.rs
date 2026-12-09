@@ -49,13 +49,28 @@ impl Serialize for CommandError {
 
 pub(crate) type CmdResult<T> = Result<T, CommandError>;
 
+/// 앱 설정에 적은 Docker 주소. 비어 있으면 자동으로 찾는다.
+/// 설정을 못 읽어도 비어 있는 것으로 본다 (설정 파일 문제로 Docker까지 막히지 않게).
+fn docker_host(state: &AppState) -> String {
+    crate::settings::app::AppSettings::load(&state.settings_path).map(|s| s.docker_host).unwrap_or_default()
+}
+
 pub(crate) fn manager(state: &AppState) -> CmdResult<DockerManager> {
-    Ok(DockerManager::connect(state.image_policy.clone())?)
+    Ok(DockerManager::connect_to(state.image_policy.clone(), &docker_host(state))?)
+}
+
+/// 엔진 상태. 엔진이 꺼져 있어 붙지 못한 것도 오류가 아니라 "연결 안 됨" 상태로 돌려준다.
+pub(crate) async fn engine_status(state: &AppState) -> CmdResult<EngineStatus> {
+    let endpoint = crate::docker::endpoint::resolve(&docker_host(state)).map_err(DockerError::Connect)?;
+    match manager(state) {
+        Ok(m) => Ok(m.engine_status().await),
+        Err(e) => Ok(EngineStatus::unreachable(endpoint, e.to_string())),
+    }
 }
 
 #[tauri::command]
 pub async fn docker_status(state: State<'_, AppState>) -> CmdResult<EngineStatus> {
-    Ok(manager(&state)?.engine_status().await)
+    engine_status(&state).await
 }
 
 #[tauri::command]

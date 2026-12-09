@@ -6,6 +6,8 @@ export type Provider = "claude" | "codex" | "gemini" | "grok";
 
 export interface EngineStatus {
   reachable: boolean;
+  /** 연결을 시도한 주소 */
+  endpoint: string;
   version: string | null;
   api_version: string | null;
   os: string | null;
@@ -89,6 +91,8 @@ export interface AppSettings {
   last_project: string | null;
   /** 실행 환경 스냅샷 폴더. 비어 있으면 기본 위치 */
   snapshot_dir: string;
+  /** Docker 엔진 주소. 비어 있으면 자동으로 찾는다 */
+  docker_host: string;
 }
 
 /** 스냅샷 폴더 정보 (앱 설정 화면) */

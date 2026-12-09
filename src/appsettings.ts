@@ -1,4 +1,4 @@
-// 앱 설정 화면: 실행 기본값, 실행 전 확인 범위, 스냅샷 저장 위치, 공급자 토큰.
+// 앱 설정 화면: 실행 기본값, 실행 전 확인 범위, Docker 주소, 스냅샷 저장 위치, 공급자 토큰.
 import { ask, open } from "@tauri-apps/plugin-dialog";
 
 import { api, errorText, type ConfirmBeforeRun, type SnapshotLocation } from "./api";
@@ -16,9 +16,50 @@ export async function renderAppSettings() {
   } catch (e) {
     setMsg("app-msg", errorText(e), "error");
   }
+  await renderDockerHost();
   await renderSnapshot();
   await renderCredentials($("cred-rows"), $("cred-dir"));
   await renderSecrets($("secret-rows"));
+}
+
+// ---- Docker 연결 ----
+
+/** 지금 붙어 있는(붙으려 한) 주소와 연결 상태를 보여 준다. 연결됐으면 true */
+async function showDockerEndpoint(): Promise<boolean> {
+  const custom = !!state.app?.docker_host.trim();
+  $("docker-host-reset").hidden = !custom;
+  try {
+    const s = await api.dockerStatus();
+    const how = custom ? "직접 적은 주소" : "자동으로 찾은 주소";
+    $("docker-host-info").textContent = `${how} · ${s.endpoint} · ${s.reachable ? `연결됨${s.version ? ` (Docker ${s.version})` : ""}` : "연결 안 됨"}`;
+    return s.reachable;
+  } catch (e) {
+    $("docker-host-info").textContent = errorText(e);
+    return false;
+  }
+}
+
+async function renderDockerHost() {
+  $<HTMLInputElement>("docker-host").value = state.app?.docker_host ?? "";
+  setMsg("docker-host-msg", "");
+  await showDockerEndpoint();
+}
+
+/** 주소를 저장하고 바로 연결해 본다. 연결이 안 돼도 저장은 한다 (엔진을 나중에 켤 수 있으므로) */
+async function applyDockerHost(host: string) {
+  if (!state.app) return;
+  const next = structuredClone(state.app);
+  next.docker_host = host;
+  try {
+    state.app = await api.appSettingsSave(next);
+  } catch (e) {
+    setMsg("docker-host-msg", errorText(e), "error");
+    return;
+  }
+  $<HTMLInputElement>("docker-host").value = state.app.docker_host;
+  setMsg("docker-host-msg", "연결을 확인하는 중…");
+  if (await showDockerEndpoint()) setMsg("docker-host-msg", "저장했고 연결됐습니다", "ok");
+  else setMsg("docker-host-msg", "저장했지만 이 주소로 연결되지 않습니다. 엔진이 켜져 있는지와 주소를 확인하세요", "error");
 }
 
 // ---- 스냅샷 저장 위치 ----
@@ -78,6 +119,14 @@ export function initAppSettings() {
       }
     }),
   );
+
+  const hostSave = $<HTMLButtonElement>("docker-host-save");
+  hostSave.addEventListener("click", () => busy(hostSave, () => applyDockerHost($<HTMLInputElement>("docker-host").value.trim())));
+  $<HTMLInputElement>("docker-host").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") hostSave.click();
+  });
+  const hostReset = $<HTMLButtonElement>("docker-host-reset");
+  hostReset.addEventListener("click", () => busy(hostReset, () => applyDockerHost("")));
 
   const pick = $<HTMLButtonElement>("snap-pick");
   pick.addEventListener("click", () =>

@@ -374,6 +374,20 @@
               <span id="app-msg" class="msg" role="status"></span>
             </div>
           </div>
+          <!-- Docker 주소: Docker Desktop이면 비워 둔다. 다른 엔진(Podman, 직접 띄운 dockerd)일 때만 적는다 -->
+          <div class="panel">
+            <h2>Docker 연결</h2>
+            <p class="hint">Docker Desktop을 쓰면 비워 두세요. 앱이 알아서 찾습니다. 다른 엔진을 쓸 때만 소켓 경로나 pipe 이름, <code>tcp://</code> 주소를 적습니다.</p>
+            <div class="snap-row">
+              <input id="docker-host" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="비워 두면 자동으로 찾기" aria-label="Docker 주소" />
+              <button id="docker-host-save" type="button" class="primary">저장하고 연결 확인</button>
+            </div>
+            <div class="savebar">
+              <span id="docker-host-info" class="muted small"></span>
+              <button id="docker-host-reset" type="button" class="link" hidden>자동으로 되돌리기</button>
+            </div>
+            <p id="docker-host-msg" class="msg" role="status"></p>
+          </div>
           <!-- 저장 위치: 실행 환경 스냅샷(.tar, 프로젝트마다 1GB 넘음)을 둘 폴더 -->
           <div class="panel">
             <h2>스냅샷 저장 위치</h2>

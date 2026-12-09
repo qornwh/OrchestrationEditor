@@ -99,30 +99,21 @@ fn driver(app: &AppHandle, state: &AppState, project: &str, dir: PathBuf, goal: 
     }
 }
 
-/// Docker Desktop이 설치된 자리 (모든 사용자용 기본 설치 경로)
-const DOCKER_DESKTOP: &str = r"C:\Program Files\Docker\Docker\Docker Desktop.exe";
-
-/// Docker Desktop 실행 파일을 찾는다. 모든 사용자용 설치와 사용자별 설치(%LOCALAPPDATA%\Programs\DockerDesktop)를 차례로 본다.
-fn docker_desktop_exe() -> Option<PathBuf> {
-    let per_user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\DockerDesktop\Docker Desktop.exe"));
-    std::iter::once(PathBuf::from(DOCKER_DESKTOP)).chain(per_user).find(|p| p.is_file())
-}
 /// Docker가 꺼져 있을 때 켜고 기다리는 최대 시간(초)
 const DOCKER_WAIT_SECS: u64 = 120;
 
 /// 시작 전에 꼭 필요한 것(Docker 연결, Claude 토큰)을 확인한다.
 /// Docker가 꺼져 있으면 사람에게 켜라고 하기 전에 Docker Desktop을 직접 켜고 준비될 때까지 기다린다.
 async fn check_ready(state: &AppState) -> CmdResult<DockerManager> {
-    let docker = manager(state)?;
-    if !docker.engine_status().await.reachable {
-        let started = docker_desktop_exe().is_some_and(|exe| std::process::Command::new(exe).spawn().is_ok());
-        if !started {
+    // macOS·Linux는 엔진이 꺼져 있으면 소켓이 없어 연결을 만드는 것부터 실패할 수 있다. 그래서 상태부터 본다
+    if !crate::commands::engine_status(state).await?.reachable {
+        if !crate::docker::endpoint::start_docker_desktop() {
             return Err(RunError::Invalid("Docker가 꺼져 있고 Docker Desktop을 찾지 못해 직접 켜지 못했습니다. Docker Desktop을 실행한 뒤 다시 눌러 주세요 (적은 내용은 그대로 있습니다)".into()).into());
         }
         let mut ready = false;
         for _ in 0..DOCKER_WAIT_SECS / 3 {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            if docker.engine_status().await.reachable {
+            if crate::commands::engine_status(state).await?.reachable {
                 ready = true;
                 break;
             }
@@ -131,6 +122,7 @@ async fn check_ready(state: &AppState) -> CmdResult<DockerManager> {
             return Err(RunError::Invalid(format!("Docker Desktop을 켰지만 {DOCKER_WAIT_SECS}초 안에 준비되지 않았습니다. 잠시 뒤 다시 눌러 주세요 (적은 내용은 그대로 있습니다)")).into());
         }
     }
+    let docker = manager(state)?;
     state.credentials.exec_env(crate::credentials::Provider::Claude)?;
     Ok(docker)
 }

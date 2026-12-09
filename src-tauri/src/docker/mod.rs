@@ -1,5 +1,6 @@
 //! 작업 컨테이너 관리 (기획서 5장, 9장, 10장).
 
+pub mod endpoint;
 pub mod env;
 pub mod error;
 pub mod manager;

@@ -4,7 +4,7 @@
 
 # OrchestrationEditor
 
-**목표 한 줄을 주면, AI 팀이 격리된 컨테이너 안에서 일을 나눠 진행하고<br/>당신이 확인한 파일만 프로젝트에 반영하는 Windows 데스크톱 앱**
+**목표 한 줄을 주면, AI 팀이 격리된 컨테이너 안에서 일을 나눠 진행하고<br/>당신이 확인한 파일만 프로젝트에 반영하는 Windows · macOS 데스크톱 앱**
 
 Tauri 2 · Rust · TypeScript · Docker · Claude Code
 
@@ -56,14 +56,15 @@ AI 코딩 도구에 큰 일을 맡기면 세 가지가 불안합니다.
 
 | 항목 | 설명 |
 |---|---|
-| Windows 10/11 (x64) | 현재 Windows만 지원합니다 |
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Linux 컨테이너 모드. 설치만 해 두면 됩니다. 꺼져 있으면 팀을 시작할 때 앱이 켭니다 |
+| Windows 10/11 (x64) 또는 macOS 11 이상 (Apple Silicon) | Linux와 Intel Mac용 설치 파일은 아직 없습니다 |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Linux 컨테이너 모드. 설치만 해 두면 됩니다. 꺼져 있으면 팀을 시작할 때 앱이 켭니다. 다른 엔진을 쓰면 앱 설정의 **Docker 연결**에 주소를 적습니다 |
 | Claude 계정 | Claude Code를 쓸 수 있는 구독(Pro · Max) 또는 API 계정 |
 | [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) | 토큰을 받을 때 한 번 씁니다 (`claude setup-token`) |
 
 ### 설치
 
-- **설치 파일**: [Releases](../../releases)에서 `OrchestrationEditor_<버전>_x64-setup.exe` 또는 `.msi`를 받아 실행합니다. 설치 파일에 코드 서명이 없어서 Windows가 "PC 보호" 경고를 띄울 수 있습니다. **추가 정보 → 실행**을 누르면 설치됩니다.
+- **Windows**: [Releases](../../releases)에서 `OrchestrationEditor_<버전>_x64-setup.exe` 또는 `.msi`를 받아 실행합니다. 설치 파일에 코드 서명이 없어서 Windows가 "PC 보호" 경고를 띄울 수 있습니다. **추가 정보 → 실행**을 누르면 설치됩니다.
+- **macOS**: [Releases](../../releases)에서 `OrchestrationEditor_<버전>_aarch64.dmg`를 받아 열고 앱을 응용 프로그램 폴더로 옮깁니다. 서명과 공증이 없어서 처음 열 때 막힐 수 있습니다. **시스템 설정 → 개인정보 보호 및 보안**에서 **그래도 열기**를 누릅니다.
 - **소스에서 실행**: 아래 [개발](#개발)을 보세요.
 
 ### 다섯 단계
@@ -142,7 +143,7 @@ AI 코딩 도구에 큰 일을 맡기면 세 가지가 불안합니다.
 
 ### 4. 이 PC에서 빌드 확인
 
-팀은 Linux 컨테이너 안에서만 빌드와 테스트를 돌립니다. Windows 프로그램이라면 내 PC에서도 되는지 따로 확인해야 합니다.
+팀은 Linux 컨테이너 안에서만 빌드와 테스트를 돌립니다. Windows나 macOS에서 돌아갈 프로그램이라면 내 PC에서도 되는지 따로 확인해야 합니다.
 
 - 리더는 빌드 방법 문서(`BUILD.md`)와 빌드 명령, 테스트 명령, 결과물 경로를 적어야만 일을 끝낼 수 있습니다. 결과 칸의 `빌드와 결과물`과 현황 화면에 나옵니다.
 - **`이 PC에서 빌드·테스트`**: 팀이 적은 명령을 이 PC의 프로젝트 폴더에서 실제로 돌립니다. 반영하지 않은 변경은 이 PC에 없으니 먼저 반영하세요.
@@ -417,7 +418,7 @@ ENV CARGO_HOME=/home/agent/.cargo \
 ## 동작 방식
 
 ```text
-            ┌───────────── 내 PC (Windows) ──────────────┐
+            ┌────────────────── 내 PC ───────────────────┐
   목표 ───▶ │ OrchestrationEditor                         │
             │   · 팀 루프 (라운드 진행, 우편함, 상태 저장) │
             │   · 팀 작업본 (프로젝트의 사본)             │
@@ -445,10 +446,10 @@ ENV CARGO_HOME=/home/agent/.cargo \
 | 내용 | 위치 |
 |---|---|
 | 프로젝트 설정 · 팀 문서 · 실행 환경 · 팀 노트 | 프로젝트 폴더의 `.orchestration/` |
-| 토큰 (평문 파일) | `%LOCALAPPDATA%\com.orchestrationeditor.app\credentials\` |
-| 팀 작업본 · 실행 상태 · 지난 실행 | `%LOCALAPPDATA%\com.orchestrationeditor.app\runs\` |
-| 환경 이미지 스냅샷 | `%LOCALAPPDATA%\com.orchestrationeditor.app\snapshots\` (앱 설정에서 바꿀 수 있음) |
-| 개인 문서 | `%LOCALAPPDATA%\com.orchestrationeditor.app\docs\` |
+| 토큰 (평문 파일) | 앱 데이터 폴더의 `credentials/` |
+| 팀 작업본 · 실행 상태 · 지난 실행 | 앱 데이터 폴더의 `runs/` |
+| 환경 이미지 스냅샷 | 앱 데이터 폴더의 `snapshots/` (앱 설정에서 바꿀 수 있음) |
+| 개인 문서 | 앱 데이터 폴더의 `docs/` |
 | 팀원 세션 · 작업 폴더 · 공유 산출물 | Docker 볼륨 (`oe-…`) |
 
 앱은 만든 사람의 서버로 아무것도 보내지 않습니다. 밖으로 나가는 것은 팀이 읽는 코드와 대화가 컨테이너 안의 Claude Code를 통해 Anthropic으로 전송되는 것이고, 이 부분은 사용 중인 Claude 계정의 약관을 따릅니다. 그 밖에는 현황에서 `새 버전 확인`을 눌렀을 때만 GitHub에 최신 릴리스를 묻습니다. 이때 보내는 정보는 없습니다.
@@ -468,17 +469,24 @@ ENV CARGO_HOME=/home/agent/.cargo \
 ## 알려진 한계
 
 - **에이전트**: 현재 Claude Code만 지원합니다. Anthropic의 공식 제품이 아닙니다.
-- **실행 환경**: 컨테이너가 Linux라서 Windows 전용 빌드나 GUI는 팀이 직접 확인할 수 없습니다. `이 PC에서 빌드·테스트`로 확인하고, 화면 동작은 사람이 봐야 합니다.
+- **실행 환경**: 컨테이너가 Linux라서 Windows · macOS 전용 빌드나 GUI는 팀이 직접 확인할 수 없습니다. `이 PC에서 빌드·테스트`로 확인하고, 화면 동작은 사람이 봐야 합니다.
 - **사용량**
   - 팀은 여러 에이전트를 돌리므로 혼자 쓸 때보다 사용량이 빨리 듭니다.
   - 작은 수정이라면 Claude에 직접 묻는 편이 빠르고 정확할 수 있습니다.
   - 이 앱은 오래 걸리고 나눌 수 있는 일, 격리와 승인 단계가 필요한 일에 맞습니다.
+앱 데이터 폴더는 OS마다 다릅니다.
+
+| OS | 앱 데이터 폴더 |
+|---|---|
+| Windows | `%LOCALAPPDATA%\com.orchestrationeditor.app\` |
+| macOS | `~/Library/Application Support/com.orchestrationeditor.app/` |
+
 - **네트워크**: 컨테이너는 인터넷에 나갈 수 있습니다. 프로젝트 설정의 네트워크 허용 목록은 아직 접속을 막지 않습니다. 호스트 폴더와 Docker 소켓에는 닿지 못합니다.
 - **설치 파일**: 코드 서명이 없습니다.
 
 ## 개발
 
-필요한 것: Rust (MSVC 툴체인), Node.js 20+, Docker Desktop
+필요한 것: Rust (Windows는 MSVC 툴체인, macOS는 Xcode Command Line Tools), Node.js 20+, Docker Desktop
 
 ```bash
 npm install
